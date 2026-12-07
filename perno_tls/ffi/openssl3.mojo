@@ -433,6 +433,10 @@ comptime FnX509VerifyParamSetHostflags = def(Opaque, c_uint) thin abi(
 comptime FnX509StoreAddCert = def(Opaque, Opaque) thin abi("C") -> c_int
 comptime FnX509StoreGet0Objects = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnOpensslSkNum = def(Opaque) thin abi("C") -> c_int
+comptime FnOpensslSkValue = def(Opaque, c_int) thin abi("C") -> OpaqueOpt
+comptime FnX509ObjectGet0X509 = def(Opaque) thin abi("C") -> OpaqueOpt
+comptime FnX509CheckPurpose = def(Opaque, c_int, c_int) thin abi("C") -> c_int
+comptime FnX509NameHash = def(Opaque) thin abi("C") -> c_ulong
 comptime FnX509Free = def(Opaque) thin abi("C") -> None
 comptime FnX509UpRef = def(Opaque) thin abi("C") -> c_int
 comptime FnI2dX509 = def(
@@ -542,6 +546,11 @@ struct OpenSslLib(Deinitable, Movable):
     var _x509_store_add_cert: FnX509StoreAddCert
     var _x509_store_get0_objects: FnX509StoreGet0Objects
     var _openssl_sk_num: FnOpensslSkNum
+    var _openssl_sk_value: FnOpensslSkValue
+    var _x509_object_get0_x509: FnX509ObjectGet0X509
+    var _x509_check_purpose: FnX509CheckPurpose
+    var _x509_subject_name_hash: FnX509NameHash
+    var _x509_issuer_name_hash: FnX509NameHash
     var _x509_free: FnX509Free
     var _x509_up_ref: FnX509UpRef
     var _i2d_x509: FnI2dX509
@@ -720,6 +729,21 @@ struct OpenSslLib(Deinitable, Movable):
         )
         self._openssl_sk_num = _resolve_sym[FnOpensslSkNum](
             crypto_dl, "OPENSSL_sk_num"
+        )
+        self._openssl_sk_value = _resolve_sym[FnOpensslSkValue](
+            crypto_dl, "OPENSSL_sk_value"
+        )
+        self._x509_object_get0_x509 = _resolve_sym[FnX509ObjectGet0X509](
+            crypto_dl, "X509_OBJECT_get0_X509"
+        )
+        self._x509_check_purpose = _resolve_sym[FnX509CheckPurpose](
+            crypto_dl, "X509_check_purpose"
+        )
+        self._x509_subject_name_hash = _resolve_sym[FnX509NameHash](
+            crypto_dl, "X509_subject_name_hash"
+        )
+        self._x509_issuer_name_hash = _resolve_sym[FnX509NameHash](
+            crypto_dl, "X509_issuer_name_hash"
         )
         self._x509_free = _resolve_sym[FnX509Free](crypto_dl, "X509_free")
         self._x509_up_ref = _resolve_sym[FnX509UpRef](crypto_dl, "X509_up_ref")
@@ -1240,6 +1264,46 @@ struct OpenSslLib(Deinitable, Movable):
         var r = self._openssl_sk_num(sk)
         _pin_lib(self)
         return r
+
+    @inline(.always)
+    def openssl_sk_value(self, sk: Opaque, i: c_int) -> OpaqueOpt:
+        var r = self._openssl_sk_value(sk, i)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def x509_object_get0_x509(self, a: Opaque) -> OpaqueOpt:
+        var r = self._x509_object_get0_x509(a)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def x509_check_purpose(self, x: Opaque, id: c_int, ca: c_int) -> c_int:
+        var r = self._x509_check_purpose(x, id, ca)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def x509_subject_name_hash(self, x: Opaque) -> c_ulong:
+        var r = self._x509_subject_name_hash(x)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def x509_issuer_name_hash(self, x: Opaque) -> c_ulong:
+        var r = self._x509_issuer_name_hash(x)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def prewarm_x509(self, x: Opaque):
+        """Materializes OpenSSL 3.x lazy `X509` extensions and canonical name
+        caches single-threadedly before sharing `x` across worker threads.
+        """
+        _ = self.x509_check_purpose(x, c_int(-1), c_int(0))
+        _ = self.x509_subject_name_hash(x)
+        _ = self.x509_issuer_name_hash(x)
+        _ = self.drain_errors()
 
     @inline(.always)
     def x509_free(self, x: Opaque):

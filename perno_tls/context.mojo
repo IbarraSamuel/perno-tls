@@ -782,6 +782,20 @@ def _try_load_verify_dir(ref lib: OpenSslLib, ctx: Opaque, var path: String):
     _ = lib.drain_errors()
 
 
+def _prewarm_trust_store(ref lib: OpenSslLib, ctx: Opaque):
+    """Materializes OpenSSL 3.x lazy caches on every `X509` anchor in `ctx`'s store.
+    """
+    guard case .some(store) = lib.ssl_ctx_get_cert_store(ctx) else:
+        return
+    guard case .some(objs) = lib.x509_store_get0_objects(store) else:
+        return
+    var n = Int(lib.openssl_sk_num(objs))
+    for i in range(n):
+        if case .some(obj) = lib.openssl_sk_value(objs, c_int(i)):
+            if case .some(x509) = lib.x509_object_get0_x509(obj):
+                lib.prewarm_x509(x509)
+
+
 def _configure_trust_store(
     ref lib: OpenSslLib,
     ctx: Opaque,
@@ -800,6 +814,7 @@ def _configure_trust_store(
             _ = lib.drain_errors()
         if _count_store_objects(lib, ctx) <= 0:
             raise TlsError.TRUST_STORE_EMPTY
+        _prewarm_trust_store(lib, ctx)
         return
 
     var env_file = getenv("SSL_CERT_FILE", "")
@@ -830,6 +845,7 @@ def _configure_trust_store(
 
     if _count_store_objects(lib, ctx) <= 0:
         raise TlsError.TRUST_STORE_EMPTY
+    _prewarm_trust_store(lib, ctx)
 
 
 def _alloc_ex_data(

@@ -66,6 +66,8 @@ def _parse_pem_x509_chain(
 
     if len(chain) == 0:
         raise TlsError.INVALID_PEM
+    for i in range(len(chain)):
+        lib.prewarm_x509(chain[i])
     return chain^
 
 
@@ -249,6 +251,7 @@ struct CertKeyPair(Copyable, Deinitable, Movable, Send, Sync):
             guard case .some(cert) = cert_opt else:
                 _free_x509_list(lib, chain)
                 raise TlsError.INVALID_PEM
+            lib.prewarm_x509(cert)
             chain.append(cert)
 
         var kp: ImmBytePtr = (
@@ -352,6 +355,7 @@ struct RootCertStore(Copyable, Deinitable, Movable, Send, Sync):
         _ = lib.drain_errors()
         guard case .some(cert) = cert_opt else:
             raise TlsError.INVALID_PEM
+        lib.prewarm_x509(cert)
         self._certs.append(cert)
 
     @inline(.always)

@@ -286,19 +286,19 @@ jobs:
           cache: true
           cache-write: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Verify non-io_uring TLS, Sans-I/O, DST & alloc_spy == 0 under seccomp
+      - name: Verify non-io_uring TLS, Sans-I/O & DST under seccomp
         run: |
-          for task in test-prelude test-ffi test-error test-certs test-session-cache test-hot-reload test-sans-io test-dst test-alloc-spy; do
+          for task in test-prelude test-ffi test-error test-certs test-session-cache test-hot-reload test-sans-io test-dst; do
             echo "::group::pixi run $task"
             bash "$RUNNER_TEMP/ci-run.sh" error "linux-ld3-seccomp/$task" pixi run "$task"
             echo "::endgroup::"
           done
 
-      - name: Verify TLS streams, split, OpenSSL interop & .mojoc under LD-3 epoll fallback (seccomp)
+      - name: Verify TLS streams, split, OpenSSL interop, alloc_spy == 0 & .mojoc under LD-3 epoll fallback (seccomp)
         env:
           PERNO_ALLOW_EPOLL_FALLBACK: "1"
         run: |
-          for task in test-stream test-split test-maybe-tls test-interop test-sanitizers-lifecycle test-mojoc; do
+          for task in test-stream test-split test-maybe-tls test-interop test-alloc-spy test-sanitizers-lifecycle test-mojoc; do
             echo "::group::pixi run $task"
             bash "$RUNNER_TEMP/ci-run.sh" error "linux-ld3-seccomp/$task" timeout -k 10 180 pixi run "$task"
             echo "::endgroup::"

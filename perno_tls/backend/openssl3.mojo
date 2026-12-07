@@ -6,6 +6,7 @@ from std.memory import ArcPointer, Pointer
 from perno_tls.backend.`trait` import (
     BioHandle,
     TlsBackend,
+    X509Handle,
     X509VerifyParamHandle,
 )
 from perno_tls.error import TlsError, TlsErrorContext
@@ -101,6 +102,11 @@ struct OpenSsl3Backend(TlsBackend):
     @inline(.always)
     def set_verify_time(self, param: X509VerifyParamHandle, unix_secs: Int64):
         self._lib[].x509_verify_param_set_time(param, unix_secs)
+
+    @inline(.always)
+    def prewarm_x509(self, x: X509Handle):
+        """Materializes OpenSSL 3.x lazy `X509` caches prior to sharing."""
+        self._lib[].prewarm_x509(x)
 
     @inline(.always)
     def drain_errors(self) -> UInt64:

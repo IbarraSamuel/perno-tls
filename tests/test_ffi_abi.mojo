@@ -261,5 +261,70 @@ def test_sync_error_queue_draining() raises:
     lib.ssl_ctx_free(ctx)
 
 
+def test_x509_prewarm_and_store_sk_value() raises:
+    var backend = OpenSsl3Backend()
+    ref lib = backend.lib()
+
+    comptime _TEST_CA_PEM: StaticString = """-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgICA+kwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSUGVybm8g
+VGVzdCBSb290IENBMB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAwMFowHTEb
+MBkGA1UEAwwSUGVybm8gVGVzdCBSb290IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEmN/n03q/e50yAAvWdWwYmONPvS6PI3oQ8bmVwOUeMsjStcPJuU6TxYib
+m5Tv7XOD5KVOBcXhVZmJW4pCigA9F6NjMGEwHQYDVR0OBBYEFLKWTilI2zCeh+4v
+KC8cx97lOMCfMB8GA1UdIwQYMBaAFLKWTilI2zCeh+4vKC8cx97lOMCfMA8GA1Ud
+EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgGGMAoGCCqGSM49BAMCA0kAMEYCIQC/
+kiQpReUby/DLqaSns9ifE89VrJKd3xFSWMcJlRFrPgIhAJylSqV0p+7Nyvt4PiKI
+ZJ8iOwDs6Tx+9gpBXO+dbBOJ
+-----END CERTIFICATE-----
+"""
+    var pem_span = _TEST_CA_PEM.as_bytes()
+    guard case .some(bio) = lib.bio_new_mem_buf(
+        pem_span.unsafe_ptr()
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        c_int(len(pem_span)),
+    ) else:
+        raise Error("BIO_new_mem_buf failed")
+    guard case .some(cert) = lib.pem_read_bio_x509(bio, None, None, None) else:
+        _ = lib.bio_free(bio)
+        raise Error("PEM_read_bio_X509 failed")
+    _ = lib.bio_free(bio)
+
+    backend.prewarm_x509(cert)
+    assert_true(lib.x509_subject_name_hash(cert) != 0)
+    assert_true(lib.x509_issuer_name_hash(cert) != 0)
+
+    guard case .some(meth) = lib.tls_client_method() else:
+        lib.x509_free(cert)
+        raise Error("TLS_client_method returned null")
+    guard case .some(ctx) = lib.ssl_ctx_new_ex(lib.libctx(), None, meth) else:
+        lib.x509_free(cert)
+        raise Error("SSL_CTX_new_ex returned null")
+    guard case .some(store) = lib.ssl_ctx_get_cert_store(ctx) else:
+        lib.ssl_ctx_free(ctx)
+        lib.x509_free(cert)
+        raise Error("SSL_CTX_get_cert_store returned null")
+    assert_equal(lib.x509_store_add_cert(store, cert), c_int(1))
+
+    guard case .some(objs) = lib.x509_store_get0_objects(store) else:
+        lib.ssl_ctx_free(ctx)
+        lib.x509_free(cert)
+        raise Error("X509_STORE_get0_objects returned null")
+    assert_equal(lib.openssl_sk_num(objs), c_int(1))
+    guard case .some(obj) = lib.openssl_sk_value(objs, c_int(0)) else:
+        lib.ssl_ctx_free(ctx)
+        lib.x509_free(cert)
+        raise Error("OPENSSL_sk_value returned null")
+    guard case .some(x_ptr) = lib.x509_object_get0_x509(obj) else:
+        lib.ssl_ctx_free(ctx)
+        lib.x509_free(cert)
+        raise Error("X509_OBJECT_get0_X509 returned null")
+    lib.prewarm_x509(x_ptr)
+
+    lib.ssl_ctx_free(ctx)
+    lib.x509_free(cert)
+    assert_equal(lib.drain_errors(), UInt64(0))
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
