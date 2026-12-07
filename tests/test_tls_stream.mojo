@@ -1,0 +1,625 @@
+from std.collections import List
+from std.memory import ArcPointer, MutPointer
+from std.sys import size_of
+from std.testing import TestSuite, assert_equal, assert_false, assert_true
+
+from perno import (
+    Duration,
+    FiberIo,
+    IoError,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpListener,
+    TcpStream,
+    run,
+    sim_run,
+)
+from perno.bytes import BufChain, Bytes
+from perno.io.stream import (
+    AsyncRead,
+    AsyncWrite,
+    MemStream,
+    read_exact,
+    write_all,
+)
+from perno.io.tcp import StreamHandle
+from perno.io.traits import Io
+from perno.proactor import DefaultProactor, SimProactor
+from perno_tls import (
+    CertKeyPair,
+    ClientAuthMode,
+    RootCertStore,
+    SessionCacheConfig,
+    SessionCacheMode,
+    SniEntry,
+    TlsAcceptor,
+    TlsClientConfig,
+    TlsConfig,
+    TlsConnectionInfo,
+    TlsConnector,
+    TlsError,
+    TlsErrorCode,
+    TlsIncoming,
+    TlsListener,
+    TlsListenerHandle,
+    TlsProtocolPreset,
+    TlsServerConfig,
+    TlsStream,
+    TlsVerifyMode,
+)
+from perno_tls._compat import rebind_var
+from perno_tls.backend.openssl3 import OpenSsl3Backend
+from perno_tls.spi import (
+    ClientSslCtxGuard,
+    ClientSslCtxOwner,
+    ServerSnapshotController,
+    TlsSession,
+)
+from tests.support.test_certs import (
+    ALT_CERT_PEM,
+    ALT_KEY_PEM,
+    CA_CERT_PEM,
+    EXPIRED_CERT_PEM,
+    EXPIRED_KEY_PEM,
+    EXPIRED_NOT_AFTER_SECS,
+    SERVER_KEY_PEM,
+    VALID_NOT_BEFORE_SECS,
+    server_chain_pem,
+)
+
+
+def _make_acceptor(
+    cert_pem: StringSpan,
+    key_pem: StaticString,
+    *,
+    with_sni_alt: Bool = False,
+) raises -> TlsAcceptor:
+    var cfg = TlsServerConfig(
+        CertKeyPair.from_pem_bytes(cert_pem.as_bytes(), key_pem.as_bytes())
+    )
+    cfg.tls_config.alpn_protocols.append(String("h2"))
+    cfg.tls_config.alpn_protocols.append(String("http/1.1"))
+    if with_sni_alt:
+        var alt_pair = CertKeyPair.from_pem_bytes(
+            ALT_CERT_PEM.as_bytes(), ALT_KEY_PEM.as_bytes()
+        )
+        cfg.sni_entries.append(SniEntry(String("api.perno.test"), alt_pair^))
+    return TlsAcceptor(cfg^)
+
+
+def _make_connector(
+    *,
+    alpn: StaticString = "h2",
+    alpn_required: Bool = False,
+    with_cache: Bool = False,
+) raises -> TlsConnector:
+    var cfg = TlsClientConfig()
+    if alpn.byte_length() > 0:
+        cfg.tls_config.alpn_protocols.append(String(alpn))
+    cfg.tls_config.alpn_required = alpn_required
+    var store = RootCertStore.empty()
+    _ = store.add_pem_bytes(CA_CERT_PEM.as_bytes())
+    cfg.root_store = Optional(store^)
+    var conn = TlsConnector(cfg^)
+    if with_cache:
+        return conn.with_shard_local_cache()
+    return conn^
+
+
+def _set_sim_proactor_wall_secs(
+    mut io: FiberIo[SimProactor], target_secs: Int64
+):
+    var p = io.proactor_ptr()
+    var cur_ns = p[].wall_now_ns()
+    var target_ns = target_secs * Int64(1_000_000_000)
+    p[].set_wall_clock_skew_ns(target_ns - cur_ns)
+
+
+struct _ChannelShared(Movable):
+    var a_to_b: List[UInt8]
+    var b_to_a: List[UInt8]
+    var max_write: Int
+    var write_calls: Int
+    var fail_on_write_call: Int
+
+    def __init__(out self):
+        self.a_to_b = List[UInt8]()
+        self.b_to_a = List[UInt8]()
+        self.max_write = 0
+        self.write_calls = 0
+        self.fail_on_write_call = 0
+
+
+def _drain_list(mut src: List[UInt8], buf: Span[mut=True, UInt8, _]) -> Int:
+    if len(src) == 0:
+        return 0
+    var n = len(buf) if len(buf) <= len(src) else len(src)
+    for i in range(n):
+        buf[i] = src[i]
+    var rem = List[UInt8](capacity=len(src) - n)
+    for i in range(n, len(src)):
+        rem.append(src[i])
+    src = rem^
+    return n
+
+
+struct _DuplexMemSide(AsyncRead, AsyncWrite, Movable):
+    var shared: ArcPointer[_ChannelShared]
+    var is_a: Bool
+
+    def __init__(out self, shared: ArcPointer[_ChannelShared], is_a: Bool):
+        self.shared = shared.copy()
+        self.is_a = is_a
+
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        if self.is_a:
+            return _drain_list(self.shared[].b_to_a, buf)
+        return _drain_list(self.shared[].a_to_b, buf)
+
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        self.shared[].write_calls += 1
+        if (
+            self.shared[].fail_on_write_call > 0
+            and self.shared[].write_calls >= self.shared[].fail_on_write_call
+        ):
+            raise IoError.CONNRESET
+        var n = len(data)
+        if self.shared[].max_write > 0 and n > self.shared[].max_write:
+            n = self.shared[].max_write
+        if self.is_a:
+            for i in range(n):
+                self.shared[].a_to_b.append(data[i])
+        else:
+            for i in range(n):
+                self.shared[].b_to_a.append(data[i])
+        return n
+
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        pass
+
+
+def test_tls_stream_compact_size() raises:
+    assert_true(size_of[TlsStream[TcpStream]]() < 512)
+
+
+def test_sim_tcp_listener_connector_and_bufchain() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+        var connector = _make_connector(alpn="h2", alpn_required=True)
+
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var l_ptr = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _server_task(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var inc, _ = lp[].accept_incoming(io2)
+                    with inc^.handshake_closing(io2) as srv:
+                        var s_info = srv.connection_info()
+                        assert_true(s_info.alpn == Optional(String("h2")))
+                        var buf = Array[UInt8, 4096](fill=UInt8(0))
+                        var total_read = 0
+                        while total_read < 40_960:
+                            var n = srv.read(io2, Span(buf))
+                            if n == 0:
+                                break
+                            srv.write_all(io2, Span(buf)[0:n])
+                            total_read += n
+                        assert_true(total_read >= 40_960)
+
+                grp[].spawn(io, l_ptr, _server_task, usable_stack_bytes=262144)
+
+                var stream = connector.connect_addr(io, addr, "localhost")
+                with stream^.closing(io) as cli:
+                    var c_info = cli.connection_info()
+                    assert_true(c_info.alpn == Optional(String("h2")))
+                    assert_true(c_info.sni == Optional(String("localhost")))
+                    assert_true(c_info.peer_verified)
+                    assert_true(c_info.peer_cert_der is not None)
+                    assert_true(c_info.peer_subject is not None)
+                    assert_true(c_info.peer_issuer is not None)
+
+                    var chain = BufChain()
+                    var chunk = Bytes.from_static(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    )
+                    for _ in range(640):
+                        chain.push(chunk.copy())
+                    var expected_len = len(chain)
+                    _ = cli.write_chain(io, chain)
+
+                    var got = 0
+                    var rbuf = Array[UInt8, 4096](fill=UInt8(0))
+                    while got < expected_len:
+                        var n = cli.read(io, Span(rbuf))
+                        if n == 0:
+                            break
+                        got += n
+                    assert_equal(got, expected_len)
+        return True
+
+    var res = sim_run(_entry, strict_fds=True)
+    assert_true(res^.into_value())
+
+
+def test_live_loopback_sni_and_session_resumption() raises:
+    def _entry(mut io: FiberIo[DefaultProactor]) raises -> Bool:
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(
+            s_chain, SERVER_KEY_PEM, with_sni_alt=True
+        )
+        var connector = _make_connector(alpn="h2", with_cache=True)
+
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var l_ptr = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _server_task(
+                    mut io2: FiberIo[DefaultProactor],
+                    var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    for _ in range(3):
+                        var srv_stream = lp[].accept(io2)
+                        with srv_stream^.closing(io2) as srv:
+                            var msg = Bytes.from_static("ok-resumption")
+                            srv.write_all(io2, msg.as_span())
+                            var req = Array[UInt8, 16](fill=UInt8(0))
+                            var n = srv.read(io2, Span(req))
+                            if n > 0:
+                                srv.write_all(io2, Span(req)[0:n])
+
+                grp[].spawn(io, l_ptr, _server_task, usable_stack_bytes=262144)
+
+                # Connection 1: initial full handshake
+                var s1 = connector.connect_addr(io, addr, "localhost")
+                with s1^.closing(io) as c1:
+                    assert_false(c1.connection_info().resumed)
+                    var rbuf = Array[UInt8, 32](fill=UInt8(0))
+                    read_exact(c1[], io, Span(rbuf)[0:13])
+                    c1.write_all(io, Bytes.from_static("ping").as_span())
+                    read_exact(c1[], io, Span(rbuf)[0:4])
+                assert_true(connector.cache_len() >= 1)
+
+                # Connection 2: should resume via TLS 1.3 ticket cached above
+                var s2 = connector.connect_addr(io, addr, "localhost")
+                with s2^.closing(io) as c2:
+                    assert_true(c2.connection_info().resumed)
+                    var rbuf2 = Array[UInt8, 32](fill=UInt8(0))
+                    read_exact(c2[], io, Span(rbuf2)[0:13])
+                    c2.write_all(io, Bytes.from_static("ping").as_span())
+                    read_exact(c2[], io, Span(rbuf2)[0:4])
+
+                # Connection 3: SNI dispatch to ALT_CERT_PEM (api.perno.test)
+                var s3 = connector.connect_addr(io, addr, "api.perno.test")
+                with s3^.closing(io) as c3:
+                    var info3 = c3.connection_info()
+                    assert_true(info3.sni == Optional(String("api.perno.test")))
+                    assert_true(info3.peer_verified)
+                    var rbuf3 = Array[UInt8, 32](fill=UInt8(0))
+                    read_exact(c3[], io, Span(rbuf3)[0:13])
+                    c3.write_all(io, Bytes.from_static("ping").as_span())
+                    read_exact(c3[], io, Span(rbuf3)[0:4])
+        return True
+
+    assert_true(run(_entry))
+
+
+def test_dst_clock_hook_expired_and_valid() raises:
+    # 1) Valid window under SimProactor DST wall clock -> handshake succeeds
+    def _valid_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, EXPIRED_NOT_AFTER_SECS - 10_000)
+        var acceptor = _make_acceptor(EXPIRED_CERT_PEM, EXPIRED_KEY_PEM)
+        var connector = _make_connector(alpn="")
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+        with listener^.closing(io) as l:
+            var l_ptr = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var st = lp[].accept(io2)
+                    st^.close(io2)
+
+                grp[].spawn(io, l_ptr, _srv, usable_stack_bytes=262144)
+                var cli = connector.connect_addr(
+                    io, addr, "expired.example.com"
+                )
+                cli^.close(io)
+        return True
+
+    assert_true(sim_run(_valid_entry, strict_fds=True).into_value())
+
+    # 2) Expired window under SimProactor DST wall clock -> client raises EXPIRED_CERT, zero FD leaks
+    def _expired_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, EXPIRED_NOT_AFTER_SECS + 10_000)
+        var acceptor = _make_acceptor(EXPIRED_CERT_PEM, EXPIRED_KEY_PEM)
+        var connector = _make_connector(alpn="")
+        var tcp_l = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = tcp_l.local_addr()
+        with tcp_l^.closing(io) as l:
+            var l_ptr = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            var acc_copy = acceptor.copy()
+            with io.scope(fail_fast=False) as grp:
+
+                def _srv(
+                    mut io2: FiberIo[SimProactor],
+                    var arg: Tuple[
+                        MutPointer[TcpListener, MutUntrackedOrigin], TlsAcceptor
+                    ],
+                ) raises:
+                    var sock = arg[0][].accept(io2)
+                    try:
+                        var st = arg[1].accept(io2, sock^)
+                        st^.close(io2)
+                    except:
+                        pass
+
+                grp[].spawn(
+                    io, (l_ptr, acc_copy^), _srv, usable_stack_bytes=262144
+                )
+                var got_expired = False
+                var cli_opt: Optional[TlsStream[TcpStream]] = None
+                try:
+                    cli_opt = Optional(
+                        connector.connect_addr(io, addr, "expired.example.com")
+                    )
+                except err:
+                    got_expired = (
+                        err == TlsError.EXPIRED_CERT
+                        or err == TlsError.CERT_VERIFY_FAILED
+                    )
+                if case .some(var cli) = cli_opt^:
+                    cli^.close(io)
+                assert_true(got_expired)
+        return True
+
+    assert_true(sim_run(_expired_entry, strict_fds=True).into_value())
+
+
+def test_fd_leak_zero_on_cancel_timeout_and_poison() raises:
+    def _cancel_timeout_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+        var connector = _make_connector(alpn="")
+
+        # Subcase 1: Server acceptor timeout when peer never sends ClientHello
+        var tcp_l1 = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr1 = tcp_l1.local_addr()
+        with tcp_l1^.closing(io) as l1:
+            with io.scope() as grp:
+
+                def _client_stall(
+                    mut io2: FiberIo[SimProactor], var target: SockAddr
+                ) raises:
+                    var s = TcpStream.connect(io2, target)
+                    io2.sleep(Duration.ms(80))
+                    s^.close(io2)
+
+                grp[].spawn(io, addr1.copy(), _client_stall)
+                var raw_srv = l1[].accept(io)
+                var timed_out = False
+                try:
+                    var _tls = acceptor.accept(
+                        io,
+                        raw_srv^,
+                        timeout=Optional(Duration.ms(20)),
+                    )
+                    _tls^.abort(io)
+                except err:
+                    timed_out = err == TlsError.from_io_error(IoError.TIMED_OUT)
+                assert_true(timed_out)
+
+        # Subcase 2a: Pre-cancelled StopToken rejects connect_addr immediately
+        var stop_src = StopSource()
+        _ = stop_src.request_stop(io.worker())
+        var pre_canceled = False
+        try:
+            var _cli = connector.connect_addr(
+                io, addr1, "localhost", stop_token=stop_src.token()
+            )
+            _cli^.abort(io)
+        except err:
+            pre_canceled = err == TlsError.from_io_error(IoError.STOPPED)
+        assert_true(pre_canceled)
+
+        # Subcase 2b: Mid-handshake StopToken cancels after TCP connect and closes FD
+        var mid_stop = StopSource()
+        var mid_tok = mid_stop.token()
+        var tcp_l2 = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr2 = tcp_l2.local_addr()
+        with tcp_l2^.closing(io) as l2:
+            var l2_ptr = l2._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            var stop_ptr = Pointer(to=mid_stop).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            with io.scope() as grp:
+
+                def _srv_accept_stall(
+                    mut io2: FiberIo[SimProactor],
+                    var arg: Tuple[
+                        MutPointer[TcpListener, MutUntrackedOrigin],
+                        MutPointer[StopSource, MutUntrackedOrigin],
+                    ],
+                ) raises:
+                    var s = arg[0][].accept(io2)
+                    io2.sleep(Duration.ms(10))
+                    _ = arg[1][].request_stop(io2.worker())
+                    io2.sleep(Duration.ms(20))
+                    s^.close(io2)
+
+                grp[].spawn(io, (l2_ptr, stop_ptr), _srv_accept_stall)
+                var canceled = False
+                try:
+                    var _cli = connector.connect_addr(
+                        io, addr2, "localhost", stop_token=mid_tok
+                    )
+                    _cli^.abort(io)
+                except err:
+                    canceled = err == TlsError.from_io_error(IoError.STOPPED)
+                assert_true(canceled)
+        _ = mid_stop
+
+        # Subcase 3: Partial ciphertext write failure poisons TlsStream explicitly
+        var be = OpenSsl3Backend()
+        var cfg_s = TlsServerConfig(
+            CertKeyPair.from_pem_bytes(
+                s_chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+            )
+        )
+        var s_ctrl = ServerSnapshotController(be.copy(), cfg_s^)
+        var sg = s_ctrl.acquire()
+        var cli_cfg = TlsClientConfig()
+        cli_cfg.verify_mode = TlsVerifyMode.INSECURE_SKIP_VERIFY
+        var c_owner = ClientSslCtxOwner.build(be, cli_cfg)
+        var cg = ClientSslCtxGuard(c_owner^)
+
+        var t_now = VALID_NOT_BEFORE_SECS + 10_000
+        var srv_sess = TlsSession.new_server(
+            be, sg^, verify_time_secs=Optional(t_now)
+        )
+        var cli_sess = TlsSession.new_client(
+            be,
+            cg^,
+            "localhost",
+            verify_mode=TlsVerifyMode.INSECURE_SKIP_VERIFY,
+            verify_time_secs=Optional(t_now),
+        )
+        for _ in range(32):
+            var cs = cli_sess.handshake_step()
+            while cli_sess.net_pending() > 0:
+                var rv = cli_sess.net_read_view()
+                var wv = srv_sess.net_write_view()
+                var n = len(rv) if len(rv) <= len(wv) else len(wv)
+                for i in range(n):
+                    wv[i] = rv[i]
+                cli_sess.net_read_commit(n)
+                srv_sess.net_write_commit(n)
+            var ss = srv_sess.handshake_step()
+            while srv_sess.net_pending() > 0:
+                var rv = srv_sess.net_read_view()
+                var wv = cli_sess.net_write_view()
+                var n = len(rv) if len(rv) <= len(wv) else len(wv)
+                for i in range(n):
+                    wv[i] = rv[i]
+                srv_sess.net_read_commit(n)
+                cli_sess.net_write_commit(n)
+            if cs.is_done() and ss.is_done():
+                break
+
+        var ch = ArcPointer(_ChannelShared())
+        ch[].max_write = 12
+        ch[].write_calls = 0
+        ch[].fail_on_write_call = 2
+        var side_a = _DuplexMemSide(ch, True)
+        var tls_a = TlsStream[_DuplexMemSide](side_a^, cli_sess^)
+        with tls_a^.closing(io) as guarded:
+            var write_failed = False
+            try:
+                guarded.write_all(
+                    io,
+                    Bytes.from_static(
+                        "payload-longer-than-twelve-bytes-to-force-partial-flush"
+                    ).as_span(),
+                )
+            except:
+                write_failed = True
+            assert_true(write_failed)
+            assert_true(guarded.is_poisoned())
+            var poisoned_err = False
+            try:
+                _ = guarded.write(io, Bytes.from_static("x").as_span())
+            except err2:
+                poisoned_err = err2 == IoError.CONNABORTED
+            assert_true(poisoned_err)
+            assert_true(guarded.last_tls_error() == TlsError.POISONED)
+
+        # Also validate TlsStream[MemStream] compiles and operates as AsyncRead/AsyncWrite
+        var ms = MemStream("")
+        var ms_tls = TlsStream[MemStream](ms^, srv_sess^)
+        assert_true(ms_tls.is_handshake_done())
+        ms_tls^.abort(io)
+
+        return True
+
+    assert_true(sim_run(_cancel_timeout_entry, strict_fds=True).into_value())
+
+
+def test_unexpected_eof_not_masked() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var p = io.proactor_ptr()
+        var cur_ns = p[].wall_now_ns()
+        p[].set_wall_clock_skew_ns(
+            (VALID_NOT_BEFORE_SECS + 10_000) * Int64(1_000_000_000) - cur_ns
+        )
+
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+        var connector = _make_connector(alpn="h2")
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l_ref:
+            with io.scope() as grp:
+
+                def _srv_abort(
+                    mut io2: FiberIo[SimProactor],
+                    var l_ptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var srv = l_ptr[].accept(io2)
+                    io2.sleep(Duration.ms(10))
+                    srv^.abort(io2)
+
+                var l_ptr = l_ref._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+                grp[].spawn(io, l_ptr, _srv_abort, usable_stack_bytes=262144)
+
+                var cli = connector.connect_addr(io, addr, "localhost")
+                var buf = Array[UInt8, 32](fill=UInt8(0))
+                var got_connaborted = False
+                try:
+                    _ = cli.read(io, Span(buf))
+                except err:
+                    got_connaborted = err == IoError.CONNABORTED
+                assert_true(got_connaborted)
+                assert_true(cli.last_tls_error() == TlsError.UNEXPECTED_EOF)
+                cli^.abort(io)
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

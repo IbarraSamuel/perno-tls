@@ -1,0 +1,151 @@
+# Compatibility, Security Policy, Stability Tiers & Packaging Policy
+
+This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility matrix, Mojo nightly `.mojoc` packaging rules, TLS 1.2/1.3 security defaults, three-tier API stability contract, v0.1 vs. v0.2 scope boundaries, and downstream consumption workflows.
+
+`perno-tls` is a **performance-first, Sans-I/O + Layer-1 `FiberIo` TLS 1.2/1.3 package** built on OpenSSL 3.x and [`perno`](https://github.com/IbarraSamuel/perno) (`cf8e1d966176d76c6844bcc971b56d2f29f7059b`), designed as the TLS bridge between `perno` and `perno-http`.
+
+---
+
+## 1. Supported Platforms, Mojo Toolchain & OpenSSL 3.x Matrix
+
+`perno-tls` targets **Unix platforms natively** across macOS Apple Silicon and Linux (`x86_64` and `aarch64`), verified across push/PR GitHub CI jobs covering native `kqueue` / `io_uring`, Docker seccomp `LD-3` `epoll` fallback, macOS & Linux ASan/UBSan/LSan & TSan, two-step `rattler-build` `.conda` packaging, and `pixi-build-mojo` local + GitHub consumer builds:
+
+| Platform | Architecture | Default Perno Proactor | Runtime TLS Library | Status |
+| :--- | :--- | :--- | :--- | :---: |
+| **macOS** | Apple Silicon (`arm64`) | `KqueueProactor` | `libssl.3.dylib` + `libcrypto.3.dylib` (`openssl >=3.0,<4`) | Tier-1 Native CI (`macos-15`) |
+| **Linux** | `x86_64` (`x86-64-v3`) | `IoUringProactor` *(opt-in `EpollProactor` via `LD-3`)* | `libssl.so.3` + `libcrypto.so.3` (`openssl >=3.0,<4`) | Tier-1 Native CI (`ubuntu-24.04`, live `io_uring` + Docker seccomp `epoll`) |
+| **Linux** | `aarch64` (Neoverse N1+) | `IoUringProactor` *(opt-in `EpollProactor` via `LD-3`)* | `libssl.so.3` + `libcrypto.so.3` (`openssl >=3.0,<4`) | Tier-1 Native CI (`ubuntu-24.04-arm`, live `io_uring`) |
+
+### Mojo Nightly ABI & `.mojoc` Exact-Pin Policy
+
+- **Minimum Mojo version**: `mojo >= 1.3.0.dev0` (baseline tested snapshot: `1.3.0.dev2026120405`, tracked centrally in [`perno_tls/_compat/__init__.mojo`](perno_tls/_compat/__init__.mojo)).
+- **Pinned `perno` runtime**: `https://github.com/IbarraSamuel/perno` at commit `cf8e1d966176d76c6844bcc971b56d2f29f7059b`.
+- **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive preserves non-elaborated IR and **requires an exact `mojo-compiler` version match** between build and consumption.
+  - Downstream Pixi projects consuming `perno-tls` via `pixi-build-mojo` automatically build `perno_tls.mojoc` and `perno.mojoc` against the exact `mojo-compiler` resolved in their environment.
+  - [`conda.recipe/recipe.yaml`](conda.recipe/recipe.yaml) pins `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
+- **Nightly isolation (`perno_tls._compat`)**: Volatile Mojo nightly internals (`downcast`, `rebind_var`, `forget_deinit`, `OptimizationLevel`, `SanitizeAddress`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`) live exclusively in `perno_tls._compat`.
+
+### OpenSSL 3.x Dynamic Loading & Runtime Dependencies
+
+- **Runtime Conda dependencies**: Both [`pixi.toml`](pixi.toml) (`[package.run-dependencies]`) and [`conda.recipe/recipe.yaml`](conda.recipe/recipe.yaml) (`requirements.run`) declare:
+  - `openssl >=3.0,<4`
+  - `ca-certificates`
+  - `perno`
+- **Strict versioned SONAME loading**: `OpenSslLib` loads strictly versioned OpenSSL 3.x shared libraries via `std.ffi.OwnedDLHandle`:
+  - macOS: `libcrypto.3.dylib`, `libssl.3.dylib`
+  - Linux: `libcrypto.so.3`, `libssl.so.3`
+  - Resolution order per library: `$CONDA_PREFIX/lib/<soname>` → `<exe_dir>/../lib/<soname>` → bare `<soname>`.
+  - Unversioned `libssl.dylib` / `libssl.so` are **never** loaded, guaranteeing Apple LibreSSL and OpenSSL 1.1.x are rejected at startup (`OPENSSL_version_major() != 3` raises `TlsError.BACKEND_UNAVAILABLE`).
+
+> **Host Note:** On macOS systems with Homebrew OpenSSL 4.x or Apple LibreSSL on `PATH`, always run inside `pixi run` (or ensure `$CONDA_PREFIX/lib` contains OpenSSL 3.x) so both `perno-tls` and the `openssl` CLI resolve `openssl >=3.0,<4`.
+
+---
+
+## 2. TLS Protocol, Cipher & Verification Policy
+
+| Policy Axis | Default (`v0.1`) | Configurable Options |
+| :--- | :--- | :--- |
+| **Protocol Versions** | TLS 1.2 + TLS 1.3 enabled (`TLS 1.3` preferred; `TlsProtocolPreset.DEFAULT`) | `TlsProtocolPreset.TLS_1_3_ONLY`, or explicit `min_version` / `max_version` (`TlsVersion.TLS_1_2` / `TLS_1_3`) |
+| **TLS 1.2 Ciphers** | ECDHE + AEAD-only (`ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305`) — **never** OpenSSL `DEFAULT` | `TlsConfig.tls12_cipher_list` |
+| **TLS 1.3 Ciphersuites** | `TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256` | `TlsConfig.tls13_ciphersuites` |
+| **Hardening Options** | `SSL_OP_NO_COMPRESSION \| SSL_OP_NO_RENEGOTIATION` on all contexts; `SSL_OP_CIPHER_SERVER_PREFERENCE` on server contexts | Always enforced |
+| **Client Verification** | `TlsVerifyMode.FULL` (`SSL_VERIFY_PEER` + strict DNS hostname or IP SAN verification via `X509_VERIFY_PARAM_set1_host` / `set1_ip_asc` + SNI for DNS names only) | `CA_ONLY_NO_HOSTNAME`, `INSECURE_SKIP_VERIFY` |
+| **Trust Store** | System roots (`SSL_CERT_FILE`/`SSL_CERT_DIR` + `SSL_CTX_set_default_verify_paths` + conda/OS PEM bundle probes; fails with `TRUST_STORE_EMPTY` if 0 anchors) | Explicit `RootCertStore` (in-memory PEM/DER, **skips all OS/env probes** for 100% hermetic DST) |
+| **Unclean EOF** | Treated as `TlsError.UNEXPECTED_EOF` (`IoError.CONNABORTED`) | `TlsConfig(ignore_unexpected_eof=True)` (`SSL_OP_IGNORE_UNEXPECTED_EOF`) |
+| **BIO Ring Size** | `32_768` bytes (`32 KiB`) per direction (`BIO_new_bio_pair`); `SSL_MODE_RELEASE_BUFFERS` off | `bio_buf_size >= 18_432`, `release_buffers: Bool = False` |
+
+---
+
+## 3. Three-Tier API Stability Contract
+
+`perno-tls` partitions its public surface into three stability tiers plus one private compatibility module:
+
+| Tier | Import Path | Exported Symbols | Stability Commitment (`0.1` → `1.0`) |
+| :---: | :--- | :--- | :--- |
+| **Tier 1** | `perno_tls` | Curated application prelude (**43** exported symbols, strictly `<= 45` enforced by `pixi run test-prelude`): `PERNO_TLS_VERSION`, `TlsAcceptor`, `TlsConnector`, `TlsListener`, `TlsIncoming`, `TlsListenerHandle`, `ClosingTlsListener`, `TlsStream`, `TlsStreamHandle`, `ClosingTlsStream`, `TlsReadHalf`, `TlsWriteHalf`, `ClosingTlsReadHalf`, `ClosingTlsWriteHalf`, `SplittableStream`, `MaybeTlsStream`, `MaybeTlsStreamHandle`, `ClosingMaybeTlsStream`, `MaybeTlsReadHalf`, `MaybeTlsWriteHalf`, `ClosingMaybeTlsReadHalf`, `ClosingMaybeTlsWriteHalf`, `TlsConnectionInfo`, `CertKeyPair`, `RootCertStore`, `OcspResponse`, `SniEntry`, `CertResolver`, `StaticCertResolver`, `TlsConfig`, `TlsServerConfig`, `TlsClientConfig`, `TlsVersion`, `TlsProtocolPreset`, `ClientAuthMode`, `TlsVerifyMode`, `SessionCacheConfig`, `SessionCacheMode`, `KeylogCallbackFn`, `TicketKey`, `TlsError`, `TlsErrorCode`, `TlsErrorContext`. | Breaking changes require deprecation notes and migration guidance; core signatures stabilize first for `1.0`. |
+| **Tier 2** | `perno_tls.spi` | Sans-I/O & systems interface: `TlsSession`, `BioPair`, `TlsIoStep`, `TlsClockHook`, `TlsConnectionInfo`, `TlsBackend`, `OpenSsl3Backend`, `OpenSslLib`, opaque handle aliases (`SslCtxHandle`, `SslHandle`, `BioHandle`, `X509Handle`, `EvpPkeyHandle`, `SslSessionHandle`, `X509VerifyParamHandle`, `X509StoreHandle`), `SessionCache`, `SessionCacheState`, `TicketKey`, `TicketKeyRing`, `TicketKeySnapshot`, `SniTableSnapshot`, `AcceptorSnapshotGuard`, `ServerSnapshotController`, `ClientSslCtxOwner`, `ClientSslCtxGuard`, `ClientSslExData`, `SslCtxExData`, `TlsLastError`, `TlsReadHalfHandle`, `TlsWriteHalfHandle`, `MaybeTlsReadHalfHandle`, `MaybeTlsWriteHalfHandle`, and helpers (`configure_peer_verification`, `normalize_hostname_or_ip`, `drain_openssl_error_queue`, `format_openssl_error_string`, `map_x509_verify_error`, `format_alpn_csv`, `make_session_cache_key`). | ABI-locked within a minor release (`0.x`); may evolve across minor releases to track OpenSSL/Perno advances. |
+| **Tier 3** | `perno_tls.experimental` | Evolving diagnostics & previews: `OpenSslVersionInfo`, `probe_openssl_version_info`, `TlsRuntimeStats`. | May change between minor releases while graduating to Tier 1 or Tier 2. |
+| **Internal** | `perno_tls._compat` | Mojo nightly compatibility shims (`downcast`, `rebind_var`, `forget_deinit`, `OptimizationLevel`, `SanitizeAddress`, `PERNO_TLS_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`). | Private to `perno-tls`; not part of the public compatibility contract. |
+
+> **Tier-1 Isolation Gate (`pixi run test-prelude`):** CI strictly verifies that `perno_tls/__init__.mojo` exports `<= 45` symbols (currently **43**) and does not leak Tier-2 SPI types (`TlsSession`, `TlsBackend`, `OpenSsl3Backend`, `BioPair`, `OpenSslLib`, `SessionCache`, `SniTableSnapshot`, `TicketKeyRing`, `TlsClockHook`).
+
+---
+
+## 4. v0.1 Scope vs. v0.2 Deferred Items
+
+| Feature | Status | Notes |
+| :--- | :---: | :--- |
+| OpenSSL 3.x `OwnedDLHandle` SONAME backend (`TlsBackend` / `OpenSsl3Backend`) | **v0.1** | Explicit `OSSL_LIB_CTX`, cached function pointers, zero C macros |
+| TLS 1.2 + TLS 1.3, `TLS_1_3_ONLY`, ECDHE+AEAD policy, strict hostname/IP SAN check | **v0.1** | `SSL_OP_NO_COMPRESSION \| SSL_OP_NO_RENEGOTIATION` |
+| In-memory & file `CertKeyPair`, hermetic `RootCertStore`, fallback OS/conda probes | **v0.1** | Zero private-key byte retention after `EVP_PKEY` load |
+| Sans-I/O `TlsSession` + `BioPair` (`BIO_nread0` / `BIO_nwrite0`) | **v0.1** | Pure byte-buffer pump in `perno_tls.spi` |
+| Layer-1 `TlsStream[S]`, `ClosingTlsStream`, `BufChain` coalescing, poisoning | **v0.1** | `StopToken` + `Duration` timeout + `alloc_spy == 0` steady-state |
+| Post-handshake `into_split()` (`TlsReadHalf`, `TlsWriteHalf`, `reunite()`) | **v0.1** | `perno.sync.LocalMutex` serializes `wbio -> write_half` flushes |
+| ALPN, SNI (exact + wildcard) + wait-free atomic `reload()`, mTLS, OCSP stapling, tickets, client LRU+TTL cache, keylog | **v0.1** | Strictly synchronous, non-throwing OpenSSL C callbacks |
+| `perno-http` bridge (`TlsAcceptor`, `TlsConnector`, `TlsListener`, `TlsIncoming`, `MaybeTlsStream[S]`) | **v0.1** | `Send + Copyable` acceptor/connector; zero-vtable `Plain \| Tls` |
+| Layer-0 P2300 `TlsSenders` | **v0.2** | Deferred; v0.1 ships Sans-I/O `TlsSession` + Layer-1 `TlsStream` |
+| Linux kTLS kernel offload (`perno_tls.experimental`) | **v0.2** | Deferred; BIO pair zero-copy rings cover v0.1 |
+| TLS 1.3 0-RTT early data | **v0.2** | Deferred |
+| macOS `Security.framework` Keychain trust integration | **v0.2** | Deferred; v0.1 uses OpenSSL trust stores + conda `ca-certificates` |
+
+---
+
+## 5. Downstream Consumption Workflows
+
+### A. Pixi GitHub Repository Dependency via `pixi-build-mojo` *(Recommended)*
+
+[`pixi.toml`](pixi.toml) configures `[workspace] preview = ["pixi-build"]` and `pixi-build-mojo >=0.2.10,<1` with `openssl >=3.0,<4`, `ca-certificates`, and pinned `perno` in `[package.run-dependencies]`:
+
+```toml
+[workspace]
+name = "my-tls-app"
+version = "0.1.0"
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[dependencies]
+mojo = ">=1.3.0.dev0"
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "<commit-sha>" }
+# Or for a local checkout:
+# perno-tls = { path = "/path/to/perno-tls" }
+```
+
+Install, run, and build with **zero `-I` flags**:
+
+```bash
+pixi install
+pixi run mojo run --Werror main.mojo
+pixi run mojo build --Werror -O3 main.mojo -o my-tls-app
+```
+
+Verify both local and GitHub consumer flows via `pixi run test-pixi-build`.
+
+### B. Manual Precompiled `.mojoc` or `uv` Nightly Wheel Workflow
+
+```bash
+# Precompile `perno_tls.mojoc` locally (requires `perno.mojoc` on `-I` path)
+pixi run build-package        # -> package/perno_tls.mojoc
+pixi run test-mojoc           # isolated /tmp consumer + alloc_spy == 0
+```
+
+When using `uv` with Modular's nightly wheel index, ensure OpenSSL 3.x shared libraries and a CA bundle are installed on the host (`CONDA_PREFIX`, `SSL_CERT_FILE`, or OS paths) and precompile both `perno` and `perno_tls` with the exact same `mojo-compiler`.
+
+### C. Two-Step Local Conda Package Build (`rattler-build`)
+
+Because `perno` is pinned directly from GitHub (`cf8e1d966176d76c6844bcc971b56d2f29f7059b`), build `perno` into `./dist-conda` first, then build `perno-tls` against `./dist-conda`:
+
+```bash
+git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
+git -C /tmp/_perno checkout cf8e1d966176d76c6844bcc971b56d2f29f7059b
+
+pixi exec rattler-build build \
+  --recipe /tmp/_perno/conda.recipe/recipe.yaml \
+  -c https://conda.modular.com/max-nightly -c conda-forge \
+  --output-dir dist-conda
+
+pixi exec rattler-build build \
+  --recipe conda.recipe/recipe.yaml \
+  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge \
+  --output-dir dist-conda
+```

@@ -1,0 +1,1579 @@
+"""OpenSSL 3.x `SSL_CTX` builders, trust store loader, hostname/IP verification, synchronous C callbacks, and wait-free SNI hot-reload snapshots."""
+
+from std.atomic import Atomic
+from std.collections.string.string_span import _get_kgen_string
+from std.ffi import CStringSpan, c_int, c_long, c_size_t, c_uint
+from std.memory import (
+    Layout,
+    MutPointer,
+    Pointer,
+    ThinAllocation,
+    alloc,
+    dealloc,
+)
+from std.os import getenv
+from std.os.path import exists
+from std.sys import align_of
+
+from perno.core.traits import Send, Sync
+from perno.sys.arch import cpu_relax
+from perno_tls.backend.openssl3 import OpenSsl3Backend
+from perno_tls.certs import (
+    CertKeyPair,
+    OcspResponse,
+    RootCertStore,
+    ascii_lower_eq,
+    is_wildcard_sni_pattern,
+    match_wildcard_sni_bytes,
+    normalize_sni_name,
+    wildcard_suffix_from_pattern,
+)
+from perno_tls.config import (
+    ClientAuthMode,
+    KeylogCallbackFn,
+    TlsClientConfig,
+    TlsConfig,
+    TlsServerConfig,
+    TlsVerifyMode,
+    encode_alpn_wire,
+)
+from perno_tls.error import TlsError
+from perno_tls.ffi.openssl3 import (
+    SSL_AD_UNRECOGNIZED_NAME,
+    SSL_CTRL_EXTRA_CHAIN_CERT,
+    SSL_CTRL_MODE,
+    SSL_CTRL_SET_MAX_PROTO_VERSION,
+    SSL_CTRL_SET_MIN_PROTO_VERSION,
+    SSL_CTRL_SET_SESS_CACHE_MODE,
+    SSL_CTRL_SET_TLSEXT_HOSTNAME,
+    SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG,
+    SSL_CTRL_SET_TLSEXT_SERVERNAME_CB,
+    SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB,
+    SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG,
+    SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP,
+    SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
+    SSL_MODE_ENABLE_PARTIAL_WRITE,
+    SSL_MODE_RELEASE_BUFFERS,
+    SSL_OP_CIPHER_SERVER_PREFERENCE,
+    SSL_OP_IGNORE_UNEXPECTED_EOF,
+    SSL_OP_NO_COMPRESSION,
+    SSL_OP_NO_RENEGOTIATION,
+    SSL_OP_NO_TICKET,
+    SSL_SESS_CACHE_CLIENT,
+    SSL_SESS_CACHE_NO_INTERNAL_STORE,
+    SSL_SESS_CACHE_OFF,
+    SSL_TLSEXT_ERR_ALERT_FATAL,
+    SSL_TLSEXT_ERR_NOACK,
+    SSL_TLSEXT_ERR_OK,
+    SSL_VERIFY_CLIENT_ONCE,
+    SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+    SSL_VERIFY_NONE,
+    SSL_VERIFY_PEER,
+    TLSEXT_NAMETYPE_host_name,
+    X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS,
+    BytePtr,
+    CStr,
+    CStrOpt,
+    FnSslGetExData,
+    FnSslGetSslCtx,
+    ImmBytePtr,
+    Opaque,
+    OpaqueOpt,
+    OpenSslLib,
+    ssl_ctx_ex_index_cached,
+    ssl_ex_index_cached,
+)
+from perno_tls.session_cache import SessionCache, SessionCacheState
+from perno_tls.tickets import (
+    TicketKey,
+    TicketKeyRing,
+    TicketKeySnapshot,
+    handle_ticket_key_evp_cb,
+)
+
+
+# ===-----------------------------------------------------------------------===#
+# Process-Wide Atomic Callback Trampoline Function Slots (dlclose/dlopen safe)
+# ===-----------------------------------------------------------------------===#
+
+comptime _ZERO_U64: UInt64 = 0
+
+
+@inline(.never)
+def _cb_ssl_get_ssl_ctx_slot() -> (
+    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+):
+    var raw = Pointer[UInt64, MutUntrackedOrigin](
+        _mlir_value=__mlir_op.`pop.global_alloc`[
+            name=_get_kgen_string["_perno_tls_cb_ssl_get_ssl_ctx"](),
+            count=Int(1).__mlir_index__(),
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_type,
+            alignment=align_of[UInt64]().__mlir_index__(),
+            initializer=_ZERO_U64,
+        ]()
+    )
+    return raw.unsafe_bitcast[Atomic[UInt64]]()
+
+
+@inline(.never)
+def _cb_ssl_ctx_get_ex_data_slot() -> (
+    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+):
+    var raw = Pointer[UInt64, MutUntrackedOrigin](
+        _mlir_value=__mlir_op.`pop.global_alloc`[
+            name=_get_kgen_string["_perno_tls_cb_ssl_ctx_get_ex_data"](),
+            count=Int(1).__mlir_index__(),
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_type,
+            alignment=align_of[UInt64]().__mlir_index__(),
+            initializer=_ZERO_U64,
+        ]()
+    )
+    return raw.unsafe_bitcast[Atomic[UInt64]]()
+
+
+@inline(.never)
+def _cb_ssl_get_ex_data_slot() -> (
+    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+):
+    var raw = Pointer[UInt64, MutUntrackedOrigin](
+        _mlir_value=__mlir_op.`pop.global_alloc`[
+            name=_get_kgen_string["_perno_tls_cb_ssl_get_ex_data"](),
+            count=Int(1).__mlir_index__(),
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_type,
+            alignment=align_of[UInt64]().__mlir_index__(),
+            initializer=_ZERO_U64,
+        ]()
+    )
+    return raw.unsafe_bitcast[Atomic[UInt64]]()
+
+
+def _ensure_callback_abi(ref lib: OpenSslLib):
+    """Refreshes atomic C-ABI trampoline pointers for the currently loaded `libssl`.
+
+    Always updates the atomic slots rather than caching write-once across
+    `dlclose()` + `dlopen()` cycles, preventing stale ASLR addresses when all
+    `OpenSsl3Backend` handles in a process are dropped and later recreated.
+    """
+    var f1 = lib._ssl_get_ssl_ctx
+    var f2 = lib._ssl_ctx_get_ex_data
+    var f3 = lib._ssl_get_ex_data
+    _cb_ssl_get_ssl_ctx_slot()[].store[ordering=.release](
+        Pointer(to=f1).unsafe_bitcast[UInt64]()[]
+    )
+    _cb_ssl_ctx_get_ex_data_slot()[].store[ordering=.release](
+        Pointer(to=f2).unsafe_bitcast[UInt64]()[]
+    )
+    _cb_ssl_get_ex_data_slot()[].store[ordering=.release](
+        Pointer(to=f3).unsafe_bitcast[UInt64]()[]
+    )
+
+
+@inline(.always)
+def _recover_ctx_ex_data(
+    ssl: Opaque,
+) -> Optional[MutPointer[SslCtxExData, MutUntrackedOrigin]]:
+    var idx = ssl_ctx_ex_index_cached()
+    if idx < 0:
+        return None
+    var f1_bits = _cb_ssl_get_ssl_ctx_slot()[].load[ordering=.acquire]()
+    var f2_bits = _cb_ssl_ctx_get_ex_data_slot()[].load[ordering=.acquire]()
+    if f1_bits == UInt64(0) or f2_bits == UInt64(0):
+        return None
+    var get_ssl_ctx = Pointer(to=f1_bits).unsafe_bitcast[FnSslGetSslCtx]()[]
+    var get_ctx_ex = Pointer(to=f2_bits).unsafe_bitcast[FnSslGetExData]()[]
+    guard case .some(ssl_ctx) = get_ssl_ctx(ssl) else:
+        return None
+    guard case .some(raw) = get_ctx_ex(ssl_ctx, idx) else:
+        return None
+    return Optional(raw.unsafe_bitcast[SslCtxExData]())
+
+
+@inline(.always)
+def _recover_ssl_ex_data(
+    ssl: Opaque,
+) -> Optional[MutPointer[ClientSslExData, MutUntrackedOrigin]]:
+    var idx = ssl_ex_index_cached()
+    if idx < 0:
+        return None
+    var f3_bits = _cb_ssl_get_ex_data_slot()[].load[ordering=.acquire]()
+    if f3_bits == UInt64(0):
+        return None
+    var get_ssl_ex = Pointer(to=f3_bits).unsafe_bitcast[FnSslGetExData]()[]
+    guard case .some(raw) = get_ssl_ex(ssl, idx) else:
+        return None
+    return Optional(raw.unsafe_bitcast[ClientSslExData]())
+
+
+# ===-----------------------------------------------------------------------===#
+# Immutable Ex-Data Structures
+# ===-----------------------------------------------------------------------===#
+
+
+struct SslCtxExData(Deinitable, Movable):
+    """Immutable per-`SSL_CTX` callback state attached at `ssl_ctx_ex_index()`.
+    """
+
+    var lib_ptr: MutPointer[OpenSslLib, MutUntrackedOrigin]
+    var alpn_wire: List[UInt8]
+    var alpn_required: Bool
+    var ocsp_der: List[UInt8]
+    var keylog_cb: Optional[KeylogCallbackFn]
+    var ticket_snapshot: Optional[
+        MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+    ]
+    var session_cache_ptr: Optional[
+        MutPointer[SessionCacheState, MutUntrackedOrigin]
+    ]
+
+    def __init__(
+        out self,
+        lib_ptr: MutPointer[OpenSslLib, MutUntrackedOrigin],
+        var alpn_wire: List[UInt8],
+        alpn_required: Bool,
+        var ocsp_der: List[UInt8],
+        keylog_cb: Optional[KeylogCallbackFn],
+        ticket_snapshot: Optional[
+            MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+        ],
+        session_cache_ptr: Optional[
+            MutPointer[SessionCacheState, MutUntrackedOrigin]
+        ],
+    ):
+        self.lib_ptr = lib_ptr
+        self.alpn_wire = alpn_wire^
+        self.alpn_required = alpn_required
+        self.ocsp_der = ocsp_der^
+        self.keylog_cb = keylog_cb
+        self.ticket_snapshot = ticket_snapshot
+        self.session_cache_ptr = session_cache_ptr
+
+
+struct ClientSslExData(Deinitable, Movable):
+    """Per-`SSL*` metadata attached at `ssl_ex_index()` for client `new_session_cb`.
+    """
+
+    var cache_key: String
+    var now_ns: UInt64
+
+    def __init__(out self, var cache_key: String, now_ns: UInt64):
+        self.cache_key = cache_key^
+        self.now_ns = now_ns
+
+
+# ===-----------------------------------------------------------------------===#
+# IP-Literal Detection & Hostname/SNI Verification
+# ===-----------------------------------------------------------------------===#
+
+
+def _is_ipv4_literal(bytes: Span[UInt8, _]) -> Bool:
+    var n = len(bytes)
+    if n < 7 or n > 15:
+        return False
+    var octets = 0
+    var cur = 0
+    var digits = 0
+    for i in range(n):
+        var b = bytes[i]
+        if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
+            if digits == 1 and cur == 0:
+                return False
+            cur = cur * 10 + Int(b - UInt8(ord("0")))
+            digits += 1
+            if cur > 255 or digits > 3:
+                return False
+        elif b == UInt8(ord(".")):
+            if digits == 0 or octets >= 3:
+                return False
+            octets += 1
+            cur = 0
+            digits = 0
+        else:
+            return False
+    return digits > 0 and octets == 3
+
+
+def _is_hex_digit(b: UInt8) -> Bool:
+    return (
+        (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+        or (b >= UInt8(ord("a")) and b <= UInt8(ord("f")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("F")))
+    )
+
+
+def _is_ipv6_literal(bytes: Span[UInt8, _]) -> Bool:
+    var n = len(bytes)
+    if n < 2 or n > 45:
+        return False
+    var colons = 0
+    var double_colons = 0
+    var groups = 0
+    var i = 0
+    if bytes[0] == UInt8(ord(":")):
+        if n < 2 or bytes[1] != UInt8(ord(":")):
+            return False
+        double_colons = 1
+        colons = 2
+        i = 2
+    while i < n:
+        var has_dot = False
+        var scan = i
+        while scan < n and bytes[scan] != UInt8(ord(":")):
+            if bytes[scan] == UInt8(ord(".")):
+                has_dot = True
+                break
+            scan += 1
+        if has_dot:
+            var tail = bytes[i:n]
+            if not _is_ipv4_literal(tail):
+                return False
+            groups += 2
+            break
+        var digits = 0
+        while i < n and _is_hex_digit(bytes[i]):
+            digits += 1
+            if digits > 4:
+                return False
+            i += 1
+        if digits == 0:
+            return False
+        groups += 1
+        if i < n:
+            if bytes[i] != UInt8(ord(":")):
+                return False
+            colons += 1
+            i += 1
+            if i == n:
+                return False
+            if bytes[i] == UInt8(ord(":")):
+                if double_colons > 0:
+                    return False
+                double_colons = 1
+                colons += 1
+                i += 1
+                if i < n and bytes[i] == UInt8(ord(":")):
+                    return False
+    if colons < 2:
+        return False
+    if double_colons > 0:
+        return groups < 8
+    return groups == 8
+
+
+def normalize_hostname_or_ip(server_name: StringSpan) -> Tuple[String, Bool]:
+    """Strips optional `[...]` on IPv6 literals and classifies IP literal vs DNS name.
+    """
+    var b = server_name.as_bytes()
+    var n = len(b)
+    if n >= 2 and b[0] == UInt8(ord("[")) and b[n - 1] == UInt8(ord("]")):
+        var inner = b[1 : n - 1]
+        if _is_ipv6_literal(inner):
+            return (String(StringSpan(unsafe_from_utf8=inner)), True)
+    if _is_ipv4_literal(b) or _is_ipv6_literal(b):
+        return (String(server_name), True)
+    return (String(server_name), False)
+
+
+def configure_peer_verification(
+    ref lib: OpenSslLib,
+    ssl: Opaque,
+    server_name: StringSpan,
+    verify_mode: TlsVerifyMode,
+    sni_override: Optional[String] = None,
+    disable_sni: Bool = False,
+) raises TlsError:
+    """Configures client SNI (skipping IP literals per RFC 6066) and strict host/IP SAN checks.
+    """
+    var norm = normalize_hostname_or_ip(server_name)
+    var target = norm[0]
+    var is_ip = norm[1]
+
+    if not disable_sni:
+        var sni_to_send = String()
+        if case .some(ref ov) = sni_override:
+            var ov_norm = normalize_hostname_or_ip(ov)
+            if not ov_norm[1] and ov_norm[0].byte_length() > 0:
+                sni_to_send = ov_norm[0]
+        elif not is_ip and target.byte_length() > 0:
+            sni_to_send = target
+
+        if sni_to_send.byte_length() > 0:
+            var sni_cstr = CStr(
+                unsafe_from_ptr=sni_to_send.as_c_string_span()
+                .ptr()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            var sni_parg = Optional(
+                sni_cstr.ptr()
+                .unsafe_bitcast[NoneType]()
+                .unsafe_mut_cast[True]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var rc = lib.ssl_ctrl(
+                ssl,
+                SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                c_long(TLSEXT_NAMETYPE_host_name),
+                sni_parg,
+            )
+            _ = sni_to_send^
+            if rc != 1:
+                _ = lib.drain_errors()
+                raise TlsError.INVALID_CONFIG
+
+    if verify_mode == TlsVerifyMode.FULL:
+        if target.byte_length() == 0:
+            raise TlsError.INVALID_CONFIG
+        guard case .some(vparam) = lib.ssl_get0_param(ssl) else:
+            _ = lib.drain_errors()
+            raise TlsError.OPENSSL_ERROR
+        lib.x509_verify_param_set_hostflags(
+            vparam, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
+        )
+        if is_ip:
+            var ip_copy = target
+            var ip_cstr = CStr(
+                unsafe_from_ptr=ip_copy.as_c_string_span()
+                .ptr()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            var rc = lib.x509_verify_param_set1_ip_asc(vparam, ip_cstr)
+            _ = ip_copy^
+            if rc != 1:
+                _ = lib.drain_errors()
+                raise TlsError.INVALID_CONFIG
+        else:
+            var host_copy = target
+            var host_len = host_copy.byte_length()
+            var host_cstr = CStr(
+                unsafe_from_ptr=host_copy.as_c_string_span()
+                .ptr()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            var rc = lib.x509_verify_param_set1_host(
+                vparam, host_cstr, c_size_t(host_len)
+            )
+            _ = host_copy^
+            if rc != 1:
+                _ = lib.drain_errors()
+                raise TlsError.INVALID_CONFIG
+
+
+# ===-----------------------------------------------------------------------===#
+# Strictly Synchronous, Non-Throwing OpenSSL C Callbacks
+# ===-----------------------------------------------------------------------===#
+
+
+def _sni_servername_cb(
+    ssl: Opaque,
+    al: MutPointer[c_int, MutUntrackedOrigin],
+    arg: OpaqueOpt,
+) abi("C") -> c_int:
+    guard case .some(snap_raw) = arg else:
+        return SSL_TLSEXT_ERR_OK
+    var snap = snap_raw.unsafe_bitcast[SniTableSnapshot]()
+    ref lib = snap[]._backend.lib()
+    var sni_opt = lib.ssl_get_servername(ssl, TLSEXT_NAMETYPE_host_name)
+    guard case .some(sni_cstr) = sni_opt else:
+        return SSL_TLSEXT_ERR_OK
+
+    var matched = snap[].match_domain_bytes(sni_cstr.as_bytes())
+    if case .some(matched_ctx) = matched:
+        _ = lib.ssl_set_ssl_ctx(ssl, matched_ctx)
+        return SSL_TLSEXT_ERR_OK
+
+    if snap[].strict_sni:
+        al[] = SSL_AD_UNRECOGNIZED_NAME
+        return SSL_TLSEXT_ERR_ALERT_FATAL
+    return SSL_TLSEXT_ERR_OK
+
+
+def _alpn_select_cb(
+    ssl: Opaque,
+    out_ptr: MutPointer[Optional[ImmBytePtr], MutUntrackedOrigin],
+    outlen_ptr: MutPointer[UInt8, MutUntrackedOrigin],
+    in_ptr_opt: Optional[ImmBytePtr],
+    inlen: c_uint,
+    arg: OpaqueOpt,
+) abi("C") -> c_int:
+    var ex_opt = _recover_ctx_ex_data(ssl)
+    guard case .some(ex_ptr) = ex_opt else:
+        return SSL_TLSEXT_ERR_NOACK
+
+    var server_len = len(ex_ptr[].alpn_wire)
+    if server_len == 0:
+        return (
+            SSL_TLSEXT_ERR_ALERT_FATAL if ex_ptr[].alpn_required else SSL_TLSEXT_ERR_NOACK
+        )
+
+    guard case .some(in_ptr) = in_ptr_opt else:
+        return (
+            SSL_TLSEXT_ERR_ALERT_FATAL if ex_ptr[].alpn_required else SSL_TLSEXT_ERR_NOACK
+        )
+    var client_len = Int(inlen)
+    if client_len <= 0:
+        return (
+            SSL_TLSEXT_ERR_ALERT_FATAL if ex_ptr[].alpn_required else SSL_TLSEXT_ERR_NOACK
+        )
+
+    # Server preference order: iterate each [slen, sbytes...] entry in ex[].alpn_wire
+    var si = 0
+    while si < server_len:
+        var slen = Int(ex_ptr[].alpn_wire[si])
+        si += 1
+        if slen <= 0 or si + slen > server_len:
+            break
+
+        var ci = 0
+        while ci < client_len:
+            var clen = Int(in_ptr[unsafe_offset=ci])
+            ci += 1
+            if clen <= 0 or ci + clen > client_len:
+                break
+            if clen == slen:
+                var eq = True
+                for k in range(slen):
+                    if (
+                        ex_ptr[].alpn_wire[si + k]
+                        != in_ptr[unsafe_offset=ci + k]
+                    ):
+                        eq = False
+                        break
+                if eq:
+                    out_ptr[] = Optional(in_ptr.unsafe_offset(ci))
+                    outlen_ptr[] = UInt8(clen)
+                    return SSL_TLSEXT_ERR_OK
+            ci += clen
+        si += slen
+
+    return (
+        SSL_TLSEXT_ERR_ALERT_FATAL if ex_ptr[].alpn_required else SSL_TLSEXT_ERR_NOACK
+    )
+
+
+def _ocsp_status_cb(ssl: Opaque, arg: OpaqueOpt) abi("C") -> c_int:
+    var ex_opt = _recover_ctx_ex_data(ssl)
+    guard case .some(ex_ptr) = ex_opt else:
+        return SSL_TLSEXT_ERR_NOACK
+    var n = len(ex_ptr[].ocsp_der)
+    if n <= 0:
+        return SSL_TLSEXT_ERR_NOACK
+
+    ref lib = ex_ptr[].lib_ptr[]
+    guard case .some(buf) = lib.crypto_malloc(c_size_t(n), None, c_int(0)) else:
+        _ = lib.drain_errors()
+        return SSL_TLSEXT_ERR_NOACK
+
+    var bptr = buf.unsafe_bitcast[UInt8]()
+    for i in range(n):
+        bptr[unsafe_offset=i] = ex_ptr[].ocsp_der[i]
+
+    var rc = lib.ssl_ctrl(
+        ssl,
+        SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP,
+        c_long(n),
+        Optional(buf),
+    )
+    if rc != 1:
+        _ = lib.drain_errors()
+        lib.crypto_free(Optional(buf), None, c_int(0))
+        return SSL_TLSEXT_ERR_NOACK
+    return SSL_TLSEXT_ERR_OK
+
+
+def _keylog_cb(ssl: Opaque, line_opt: CStrOpt) abi("C") -> None:
+    guard case .some(line_cstr) = line_opt else:
+        return
+    var ex_opt = _recover_ctx_ex_data(ssl)
+    guard case .some(ex_ptr) = ex_opt else:
+        return
+    if case .some(cb) = ex_ptr[].keylog_cb:
+        var bytes = line_cstr.as_bytes()
+        cb(StringSpan(unsafe_from_utf8=bytes))
+
+
+def _ticket_key_evp_cb(
+    ssl: Opaque,
+    key_name: BytePtr,
+    iv: BytePtr,
+    cipher_ctx: Opaque,
+    mac_ctx: Opaque,
+    enc: c_int,
+) abi("C") -> c_int:
+    var ex_opt = _recover_ctx_ex_data(ssl)
+    guard case .some(ex_ptr) = ex_opt else:
+        return c_int(-1)
+    guard case .some(tsnap) = ex_ptr[].ticket_snapshot else:
+        return c_int(-1)
+    return handle_ticket_key_evp_cb(
+        ex_ptr[].lib_ptr[], tsnap[], key_name, iv, cipher_ctx, mac_ctx, enc
+    )
+
+
+def _client_new_session_cb(ssl: Opaque, sess: Opaque) abi("C") -> c_int:
+    var ex_opt = _recover_ctx_ex_data(ssl)
+    guard case .some(ex_ptr) = ex_opt else:
+        return c_int(0)
+    guard case .some(cache_ptr) = ex_ptr[].session_cache_ptr else:
+        return c_int(0)
+    var ssl_ex_opt = _recover_ssl_ex_data(ssl)
+    guard case .some(client_ex) = ssl_ex_opt else:
+        return c_int(0)
+    if client_ex[].cache_key.byte_length() == 0:
+        return c_int(0)
+    # Returning 1 transfers OpenSSL's initial SSL_SESSION reference to the cache
+    # without double SSL_SESSION_up_ref; returning 0 lets OpenSSL free `sess`.
+    return c_int(1) if cache_ptr[].put_raw(
+        client_ex[].cache_key, sess, client_ex[].now_ns
+    ) else c_int(0)
+
+
+@inline(.always)
+def _fn_to_opaque[F: TrivialRegisterPassable](f: F) -> OpaqueOpt:
+    var local_f = f
+    return Optional(Pointer(to=local_f).unsafe_bitcast[Opaque]()[])
+
+
+# ===-----------------------------------------------------------------------===#
+# Shared SSL_CTX Security Policy, Cert/Chain, & Trust Store Helpers
+# ===-----------------------------------------------------------------------===#
+
+
+def _apply_common_ssl_ctx_policy(
+    ref lib: OpenSslLib, ctx: Opaque, cfg: TlsConfig, is_server: Bool
+) raises TlsError:
+    cfg.validate()
+    var vers = cfg.resolved_versions()
+    var min_v = vers[0]
+    var max_v = vers[1]
+
+    if (
+        lib.ssl_ctx_ctrl(
+            ctx,
+            SSL_CTRL_SET_MIN_PROTO_VERSION,
+            min_v.to_openssl_proto_version(),
+            None,
+        )
+        != 1
+    ):
+        _ = lib.drain_errors()
+        raise TlsError.INVALID_CONFIG
+    if (
+        lib.ssl_ctx_ctrl(
+            ctx,
+            SSL_CTRL_SET_MAX_PROTO_VERSION,
+            max_v.to_openssl_proto_version(),
+            None,
+        )
+        != 1
+    ):
+        _ = lib.drain_errors()
+        raise TlsError.INVALID_CONFIG
+
+    var ops = SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION
+    if is_server:
+        ops |= SSL_OP_CIPHER_SERVER_PREFERENCE
+    if cfg.ignore_unexpected_eof:
+        ops |= SSL_OP_IGNORE_UNEXPECTED_EOF
+    _ = lib.ssl_ctx_set_options(ctx, ops)
+
+    var mode = (
+        SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER
+    )
+    if cfg.release_buffers:
+        mode |= SSL_MODE_RELEASE_BUFFERS
+    _ = lib.ssl_ctx_ctrl(ctx, SSL_CTRL_MODE, mode, None)
+
+    var c12 = cfg.tls12_cipher_list
+    if c12.byte_length() == 0:
+        raise TlsError.INVALID_CONFIG
+    var c12_cstr = CStr(
+        unsafe_from_ptr=c12.as_c_string_span()
+        .ptr()
+        .as_imm()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    var rc12 = lib.ssl_ctx_set_cipher_list(ctx, c12_cstr)
+    _ = c12^
+    if rc12 != 1:
+        _ = lib.drain_errors()
+        raise TlsError.INVALID_CONFIG
+
+    var c13 = cfg.tls13_ciphersuites
+    if c13.byte_length() == 0:
+        raise TlsError.INVALID_CONFIG
+    var c13_cstr = CStr(
+        unsafe_from_ptr=c13.as_c_string_span()
+        .ptr()
+        .as_imm()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    var rc13 = lib.ssl_ctx_set_ciphersuites(ctx, c13_cstr)
+    _ = c13^
+    if rc13 != 1:
+        _ = lib.drain_errors()
+        raise TlsError.INVALID_CONFIG
+
+
+def _apply_cert_key_pair(
+    ref lib: OpenSslLib, ctx: Opaque, cert: CertKeyPair
+) raises TlsError:
+    var n = cert.chain_len()
+    if n <= 0:
+        raise TlsError.INVALID_PEM
+    if lib.ssl_ctx_use_certificate(ctx, cert.leaf_handle()) != 1:
+        _ = lib.drain_errors()
+        raise TlsError.INVALID_PEM
+    for i in range(1, n):
+        var inter = cert.extra_chain_handle(i)
+        if lib.x509_up_ref(inter) != 1:
+            _ = lib.drain_errors()
+            raise TlsError.OPENSSL_ERROR
+        var rc = lib.ssl_ctx_ctrl(
+            ctx, SSL_CTRL_EXTRA_CHAIN_CERT, c_long(0), Optional(inter)
+        )
+        if rc != 1:
+            lib.x509_free(inter)
+            _ = lib.drain_errors()
+            raise TlsError.OPENSSL_ERROR
+    if lib.ssl_ctx_use_private_key(ctx, cert.pkey_handle()) != 1:
+        _ = lib.drain_errors()
+        raise TlsError.KEY_MISMATCH
+    if lib.ssl_ctx_check_private_key(ctx) != 1:
+        _ = lib.drain_errors()
+        raise TlsError.KEY_MISMATCH
+
+
+def _count_store_objects(ref lib: OpenSslLib, ctx: Opaque) -> Int:
+    guard case .some(store) = lib.ssl_ctx_get_cert_store(ctx) else:
+        return 0
+    guard case .some(objs) = lib.x509_store_get0_objects(store) else:
+        return 0
+    var n = Int(lib.openssl_sk_num(objs))
+    return n if n > 0 else 0
+
+
+def _try_load_verify_file(ref lib: OpenSslLib, ctx: Opaque, var path: String):
+    if path.byte_length() == 0 or not exists(path):
+        return
+    var cstr = CStr(
+        unsafe_from_ptr=path.as_c_string_span()
+        .ptr()
+        .as_imm()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    _ = lib.ssl_ctx_load_verify_file(ctx, cstr)
+    _ = path^
+    _ = lib.drain_errors()
+
+
+def _try_load_verify_dir(ref lib: OpenSslLib, ctx: Opaque, var path: String):
+    if path.byte_length() == 0 or not exists(path):
+        return
+    var cstr = CStr(
+        unsafe_from_ptr=path.as_c_string_span()
+        .ptr()
+        .as_imm()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    _ = lib.ssl_ctx_load_verify_dir(ctx, cstr)
+    _ = path^
+    _ = lib.drain_errors()
+
+
+def _configure_trust_store(
+    ref lib: OpenSslLib,
+    ctx: Opaque,
+    explicit_store: Optional[RootCertStore],
+) raises TlsError:
+    """Loads either an explicit hermetic `RootCertStore` (zero OS probes) or system roots.
+    """
+    if case .some(ref store) = explicit_store:
+        if store.len() <= 0:
+            raise TlsError.TRUST_STORE_EMPTY
+        guard case .some(x509_store) = lib.ssl_ctx_get_cert_store(ctx) else:
+            _ = lib.drain_errors()
+            raise TlsError.OPENSSL_ERROR
+        for i in range(store.len()):
+            _ = lib.x509_store_add_cert(x509_store, store.cert_handle(i))
+            _ = lib.drain_errors()
+        if _count_store_objects(lib, ctx) <= 0:
+            raise TlsError.TRUST_STORE_EMPTY
+        return
+
+    var env_file = getenv("SSL_CERT_FILE", "")
+    if env_file.byte_length() > 0:
+        _try_load_verify_file(lib, ctx, env_file^)
+    var env_dir = getenv("SSL_CERT_DIR", "")
+    if env_dir.byte_length() > 0:
+        _try_load_verify_dir(lib, ctx, env_dir^)
+
+    _ = lib.ssl_ctx_set_default_verify_paths(ctx)
+    _ = lib.drain_errors()
+
+    if _count_store_objects(lib, ctx) <= 0:
+        var candidates = List[String]()
+        var conda_prefix = getenv("CONDA_PREFIX", "")
+        if conda_prefix.byte_length() > 0:
+            candidates.append(conda_prefix + "/ssl/cert.pem")
+            candidates.append(conda_prefix + "/ssl/cacert.pem")
+        candidates.append(String("/etc/ssl/certs/ca-certificates.crt"))
+        candidates.append(String("/etc/pki/tls/certs/ca-bundle.crt"))
+        candidates.append(String("/etc/ssl/cert.pem"))
+        candidates.append(String("/etc/openssl/cert.pem"))
+        for i in range(len(candidates)):
+            var p = candidates[i]
+            _try_load_verify_file(lib, ctx, p^)
+            if _count_store_objects(lib, ctx) >= 1:
+                break
+
+    if _count_store_objects(lib, ctx) <= 0:
+        raise TlsError.TRUST_STORE_EMPTY
+
+
+def _alloc_ex_data(
+    var ex: SslCtxExData,
+) -> MutPointer[SslCtxExData, MutUntrackedOrigin]:
+    var layout = Layout[SslCtxExData].single()
+    var mem = alloc(layout)
+    var ptr = mem^.into_thin().unsafe_leak()
+    ptr.unsafe_write(ex^)
+    return ptr
+
+
+def _free_ex_data(ptr: MutPointer[SslCtxExData, MutUntrackedOrigin]):
+    ptr.unsafe_deinit_pointee()
+    dealloc(
+        ThinAllocation[SslCtxExData](unsafe_owned_ptr=ptr).unsafe_with_layout(
+            Layout[SslCtxExData].single()
+        )
+    )
+
+
+def _build_single_server_ctx(
+    ref lib: OpenSslLib,
+    lib_ptr: MutPointer[OpenSslLib, MutUntrackedOrigin],
+    cert: CertKeyPair,
+    alpn_protocols: List[String],
+    ocsp_response: Optional[OcspResponse],
+    cfg: TlsServerConfig,
+    ticket_snapshot: Optional[
+        MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+    ],
+) raises TlsError -> Tuple[
+    Opaque, MutPointer[SslCtxExData, MutUntrackedOrigin]
+]:
+    guard case .some(meth) = lib.tls_server_method() else:
+        _ = lib.drain_errors()
+        raise TlsError.BACKEND_UNAVAILABLE
+    guard case .some(ctx) = lib.ssl_ctx_new_ex(lib.libctx(), None, meth) else:
+        _ = lib.drain_errors()
+        raise TlsError.OPENSSL_ERROR
+
+    try:
+        _apply_common_ssl_ctx_policy(lib, ctx, cfg.tls_config, True)
+        _apply_cert_key_pair(lib, ctx, cert)
+
+        if cfg.client_auth == ClientAuthMode.NONE:
+            lib.ssl_ctx_set_verify(ctx, SSL_VERIFY_NONE, None)
+        elif cfg.client_auth == ClientAuthMode.OPTIONAL:
+            _configure_trust_store(lib, ctx, cfg.client_ca_store)
+            lib.ssl_ctx_set_verify(ctx, SSL_VERIFY_PEER, None)
+        else:
+            _configure_trust_store(lib, ctx, cfg.client_ca_store)
+            lib.ssl_ctx_set_verify(
+                ctx,
+                SSL_VERIFY_PEER
+                | SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+                | SSL_VERIFY_CLIENT_ONCE,
+                None,
+            )
+
+        if cfg.enable_tickets:
+            _ = lib.ssl_ctx_set_timeout(ctx, c_long(cfg.ticket_timeout_secs))
+            if case .some(_) = ticket_snapshot:
+                if (
+                    lib.ssl_ctx_set_tlsext_ticket_key_evp_cb(
+                        ctx, _fn_to_opaque(_ticket_key_evp_cb)
+                    )
+                    != 1
+                ):
+                    _ = lib.drain_errors()
+                    raise TlsError.OPENSSL_ERROR
+        else:
+            _ = lib.ssl_ctx_set_options(ctx, SSL_OP_NO_TICKET)
+
+        var alpn_wire = encode_alpn_wire(alpn_protocols)
+        var ocsp_bytes = List[UInt8]()
+        if case .some(ref ocsp) = ocsp_response:
+            var sp = ocsp.as_bytes()
+            for i in range(len(sp)):
+                ocsp_bytes.append(sp[i])
+
+        var ex_ptr = _alloc_ex_data(
+            SslCtxExData(
+                lib_ptr,
+                alpn_wire^,
+                cfg.tls_config.alpn_required,
+                ocsp_bytes^,
+                cfg.tls_config.keylog_cb,
+                ticket_snapshot,
+                None,
+            )
+        )
+        if (
+            lib.ssl_ctx_set_ex_data(
+                ctx,
+                lib.ssl_ctx_ex_index(),
+                Optional(ex_ptr.unsafe_bitcast[NoneType]()),
+            )
+            != 1
+        ):
+            _ = lib.drain_errors()
+            _free_ex_data(ex_ptr)
+            raise TlsError.OPENSSL_ERROR
+
+        if len(ex_ptr[].alpn_wire) > 0 or ex_ptr[].alpn_required:
+            lib.ssl_ctx_set_alpn_select_cb(
+                ctx, _fn_to_opaque(_alpn_select_cb), None
+            )
+
+        if len(ex_ptr[].ocsp_der) > 0:
+            _ = lib.ssl_ctx_callback_ctrl(
+                ctx,
+                SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB,
+                _fn_to_opaque(_ocsp_status_cb),
+            )
+            _ = lib.ssl_ctx_ctrl(
+                ctx, SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG, c_long(0), None
+            )
+
+        if cfg.tls_config.keylog_cb:
+            lib.ssl_ctx_set_keylog_callback(ctx, _fn_to_opaque(_keylog_cb))
+
+        return (ctx, ex_ptr)
+    except err:
+        lib.ssl_ctx_free(ctx)
+        raise err
+
+
+# ===-----------------------------------------------------------------------===#
+# SniTableSnapshot & Wait-Free Atomic Hot Reload Controller
+# ===-----------------------------------------------------------------------===#
+
+
+struct SniTableSnapshot(Deinitable, Movable):
+    """Immutable server SNI `SSL_CTX` table + pinned ticket/ALPN/OCSP metadata.
+    """
+
+    var _backend: OpenSsl3Backend
+    var default_ctx: Opaque
+    var exact_domains: List[String]
+    var exact_ctxs: List[Opaque]
+    var wildcard_suffixes: List[String]
+    var wildcard_ctxs: List[Opaque]
+    var all_ctxs: List[Opaque]
+    var all_ex_data: List[MutPointer[SslCtxExData, MutUntrackedOrigin]]
+    var ticket_snapshot: Optional[
+        MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+    ]
+    var strict_sni: Bool
+    var bio_buf_size: Int
+    var ignore_unexpected_eof: Bool
+    var wait_for_peer_close_notify: Bool
+
+    def __init__(
+        out self,
+        var backend: OpenSsl3Backend,
+        default_ctx: Opaque,
+        var exact_domains: List[String],
+        var exact_ctxs: List[Opaque],
+        var wildcard_suffixes: List[String],
+        var wildcard_ctxs: List[Opaque],
+        var all_ctxs: List[Opaque],
+        var all_ex_data: List[MutPointer[SslCtxExData, MutUntrackedOrigin]],
+        ticket_snapshot: Optional[
+            MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+        ],
+        strict_sni: Bool,
+        bio_buf_size: Int = TlsConfig.DEFAULT_BIO_BUF_SIZE,
+        ignore_unexpected_eof: Bool = False,
+        wait_for_peer_close_notify: Bool = False,
+    ):
+        self._backend = backend^
+        self.default_ctx = default_ctx
+        self.exact_domains = exact_domains^
+        self.exact_ctxs = exact_ctxs^
+        self.wildcard_suffixes = wildcard_suffixes^
+        self.wildcard_ctxs = wildcard_ctxs^
+        self.all_ctxs = all_ctxs^
+        self.all_ex_data = all_ex_data^
+        self.ticket_snapshot = ticket_snapshot
+        self.strict_sni = strict_sni
+        self.bio_buf_size = bio_buf_size
+        self.ignore_unexpected_eof = ignore_unexpected_eof
+        self.wait_for_peer_close_notify = wait_for_peer_close_notify
+
+    def __deinit__(deinit self):
+        ref lib = self._backend.lib()
+        for i in range(len(self.all_ctxs)):
+            lib.ssl_ctx_free(self.all_ctxs[i])
+        for i in range(len(self.all_ex_data)):
+            _free_ex_data(self.all_ex_data[i])
+        if case .some(ts_ptr) = self.ticket_snapshot:
+            ts_ptr.unsafe_deinit_pointee()
+            dealloc(
+                ThinAllocation[TicketKeySnapshot](
+                    unsafe_owned_ptr=ts_ptr
+                ).unsafe_with_layout(Layout[TicketKeySnapshot].single())
+            )
+
+    @staticmethod
+    def build(
+        backend: OpenSsl3Backend,
+        config: TlsServerConfig,
+        ticket_ring: Optional[TicketKeyRing] = None,
+    ) raises TlsError -> Self:
+        config.validate()
+        ref lib = backend.lib()
+        _ensure_callback_abi(lib)
+        var lib_ptr = (
+            Pointer(to=lib)
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+        var ticket_snap_ptr: Optional[
+            MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+        ] = None
+        if config.enable_tickets:
+            if case .some(ref ring) = ticket_ring:
+                var mem = alloc(Layout[TicketKeySnapshot].single())
+                var p = mem^.into_thin().unsafe_leak()
+                p.unsafe_write(ring.snapshot())
+                ticket_snap_ptr = Optional(p)
+
+        var all_ctxs = List[Opaque]()
+        var all_ex_data = List[MutPointer[SslCtxExData, MutUntrackedOrigin]]()
+        var exact_domains = List[String]()
+        var exact_ctxs = List[Opaque]()
+        var wildcard_suffixes = List[String]()
+        var wildcard_ctxs = List[Opaque]()
+
+        try:
+            var def_pair = _build_single_server_ctx(
+                lib,
+                lib_ptr,
+                config.cert,
+                config.tls_config.alpn_protocols,
+                config.ocsp_response,
+                config,
+                ticket_snap_ptr,
+            )
+            var default_ctx = def_pair[0]
+            all_ctxs.append(default_ctx)
+            all_ex_data.append(def_pair[1])
+
+            for i in range(len(config.sni_entries)):
+                ref entry = config.sni_entries[i]
+                var norm = normalize_sni_name(entry.server_name)
+                if norm.byte_length() == 0:
+                    raise TlsError.INVALID_CONFIG
+                var alpn = (
+                    entry.alpn_protocols.value().copy() if entry.alpn_protocols else config.tls_config.alpn_protocols.copy()
+                )
+                var ocsp = (
+                    entry.ocsp_response.copy() if entry.ocsp_response else config.ocsp_response.copy()
+                )
+                var pair = _build_single_server_ctx(
+                    lib,
+                    lib_ptr,
+                    entry.cert,
+                    alpn,
+                    ocsp,
+                    config,
+                    ticket_snap_ptr,
+                )
+                var ectx = pair[0]
+                all_ctxs.append(ectx)
+                all_ex_data.append(pair[1])
+
+                if "*" in norm:
+                    if not is_wildcard_sni_pattern(norm):
+                        raise TlsError.INVALID_CONFIG
+                    wildcard_suffixes.append(wildcard_suffix_from_pattern(norm))
+                    wildcard_ctxs.append(ectx)
+                else:
+                    exact_domains.append(norm^)
+                    exact_ctxs.append(ectx)
+
+            return Self(
+                backend.copy(),
+                default_ctx,
+                exact_domains^,
+                exact_ctxs^,
+                wildcard_suffixes^,
+                wildcard_ctxs^,
+                all_ctxs^,
+                all_ex_data^,
+                ticket_snap_ptr,
+                config.strict_sni,
+                config.tls_config.bio_buf_size,
+                config.tls_config.ignore_unexpected_eof,
+                config.tls_config.wait_for_peer_close_notify,
+            )
+        except err:
+            for i in range(len(all_ctxs)):
+                lib.ssl_ctx_free(all_ctxs[i])
+            for i in range(len(all_ex_data)):
+                _free_ex_data(all_ex_data[i])
+            if case .some(ts_ptr) = ticket_snap_ptr:
+                ts_ptr.unsafe_deinit_pointee()
+                dealloc(
+                    ThinAllocation[TicketKeySnapshot](
+                        unsafe_owned_ptr=ts_ptr
+                    ).unsafe_with_layout(Layout[TicketKeySnapshot].single())
+                )
+            raise err
+
+    def install_sni_callback_at_self(mut self) raises TlsError:
+        """Installs `SSL_CTX_set_tlsext_servername_callback` pointing at stable `self`.
+        """
+        ref lib = self._backend.lib()
+        var self_arg = Optional(
+            Pointer(to=self)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        if (
+            lib.ssl_ctx_callback_ctrl(
+                self.default_ctx,
+                SSL_CTRL_SET_TLSEXT_SERVERNAME_CB,
+                _fn_to_opaque(_sni_servername_cb),
+            )
+            != 1
+        ):
+            _ = lib.drain_errors()
+            raise TlsError.OPENSSL_ERROR
+        if (
+            lib.ssl_ctx_ctrl(
+                self.default_ctx,
+                SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG,
+                c_long(0),
+                self_arg,
+            )
+            != 1
+        ):
+            _ = lib.drain_errors()
+            raise TlsError.OPENSSL_ERROR
+
+    @inline(.always)
+    def match_domain_bytes(self, sni_bytes: Span[UInt8, _]) -> Optional[Opaque]:
+        for i in range(len(self.exact_domains)):
+            if ascii_lower_eq(sni_bytes, self.exact_domains[i].as_bytes()):
+                return Optional(self.exact_ctxs[i])
+        for i in range(len(self.wildcard_suffixes)):
+            if match_wildcard_sni_bytes(
+                sni_bytes, self.wildcard_suffixes[i].as_bytes()
+            ):
+                return Optional(self.wildcard_ctxs[i])
+        return None
+
+    def match_domain(self, sni: StringSpan) -> Optional[Opaque]:
+        return self.match_domain_bytes(sni.as_bytes())
+
+    @inline(.always)
+    def default_ssl_ctx(self) -> Opaque:
+        return self.default_ctx
+
+
+struct AcceptorSnapshotBox(Deinitable, not Movable):
+    """Heap-allocated refcounted box holding an immutable `SniTableSnapshot`."""
+
+    var refs: Atomic[UInt64]
+    var snapshot: SniTableSnapshot
+
+    def __init__(out self, var snapshot: SniTableSnapshot):
+        self.refs = Atomic[UInt64](UInt64(1))
+        self.snapshot = snapshot^
+
+
+def _alloc_snapshot_box(
+    var snapshot: SniTableSnapshot,
+) raises TlsError -> MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin]:
+    var layout = Layout[AcceptorSnapshotBox].single()
+    var mem = alloc(layout)
+    var ptr = mem^.into_thin().unsafe_leak()
+
+    def _init_atomic_one() -> Atomic[UInt64]:
+        return Atomic[UInt64](UInt64(1))
+
+    Pointer(to=ptr[].refs).unsafe_write(init_with=_init_atomic_one)
+    Pointer(to=ptr[].snapshot).unsafe_write(snapshot^)
+    try:
+        ptr[].snapshot.install_sni_callback_at_self()
+    except err:
+        ptr.unsafe_deinit_pointee()
+        dealloc(
+            ThinAllocation[AcceptorSnapshotBox](
+                unsafe_owned_ptr=ptr
+            ).unsafe_with_layout(layout)
+        )
+        raise err
+    return ptr
+
+
+@inline(.always)
+def _release_snapshot_box(
+    box: MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin],
+):
+    if box[].refs.fetch_sub[ordering=.acquire_release](UInt64(1)) == UInt64(1):
+        box.unsafe_deinit_pointee()
+        dealloc(
+            ThinAllocation[AcceptorSnapshotBox](
+                unsafe_owned_ptr=box
+            ).unsafe_with_layout(Layout[AcceptorSnapshotBox].single())
+        )
+
+
+struct AcceptorSnapshotGuard(Copyable, Deinitable, Movable, Send):
+    """Refcounted pin keeping a `SniTableSnapshot` and its `SSL_CTX*`s alive for a connection.
+    """
+
+    var _box: MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(
+        out self, box: MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin]
+    ):
+        self._box = box
+
+    @inline(.always)
+    def __init__(out self, *, copy: Self):
+        _ = copy._box[].refs.fetch_add[ordering=.relaxed](UInt64(1))
+        self._box = copy._box
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        _release_snapshot_box(self._box)
+
+    @inline(.always)
+    def snapshot(ref self) -> ref[self] SniTableSnapshot:
+        return self._box[].snapshot
+
+    @inline(.always)
+    def default_ssl_ctx(self) -> Opaque:
+        return self._box[].snapshot.default_ctx
+
+    @inline(.always)
+    def ref_count(self) -> UInt64:
+        return self._box[].refs.load[ordering=.acquire]()
+
+    @inline(.always)
+    def bio_buf_size(self) -> Int:
+        return self._box[].snapshot.bio_buf_size
+
+    @inline(.always)
+    def ignore_unexpected_eof(self) -> Bool:
+        return self._box[].snapshot.ignore_unexpected_eof
+
+    @inline(.always)
+    def wait_for_peer_close_notify(self) -> Bool:
+        return self._box[].snapshot.wait_for_peer_close_notify
+
+
+struct _ReloadSpinLock(Defaultable, not Movable):
+    var _locked: Atomic[UInt8]
+
+    @inline(.always)
+    def __init__(out self):
+        self._locked = Atomic[UInt8](UInt8(0))
+
+    @inline(.always)
+    def lock(mut self):
+        while True:
+            var expected: UInt8 = 0
+            if self._locked.compare_exchange[
+                success_ordering=.acquire, failure_ordering=.relaxed
+            ](expected, UInt8(1)):
+                return
+            while self._locked.load[ordering=.relaxed]() != 0:
+                cpu_relax()
+
+    @inline(.always)
+    def unlock(mut self):
+        self._locked.store[ordering=.release](UInt8(0))
+
+
+struct ServerSnapshotController(Deinitable, not Movable, Sync):
+    """Wait-free reader / atomic writer controller backing `TlsAcceptor`.
+
+    Retains active `TlsServerConfig` and `TicketKeyRing` so both `reload()` and
+    `rotate_ticket_keys()` preserve certs, SNI, ALPN, mTLS, OCSP, and keylog.
+    """
+
+    var _backend: OpenSsl3Backend
+    var _config: TlsServerConfig
+    var _ticket_ring: Optional[TicketKeyRing]
+    var _current: Atomic[UInt64]
+    var _acquiring: Atomic[UInt64]
+    var _reload_lock: _ReloadSpinLock
+
+    def __init__(
+        out self,
+        var backend: OpenSsl3Backend,
+        var config: TlsServerConfig,
+    ) raises TlsError:
+        config.validate()
+        var ring: Optional[TicketKeyRing] = None
+        if config.enable_tickets:
+            ring = Optional(TicketKeyRing(backend))
+        var snap = SniTableSnapshot.build(backend, config, ring)
+        var box = _alloc_snapshot_box(snap^)
+        self._backend = backend^
+        self._config = config^
+        self._ticket_ring = ring^
+        self._current = Atomic[UInt64](UInt64(Int(box)))
+        self._acquiring = Atomic[UInt64](UInt64(0))
+        self._reload_lock = _ReloadSpinLock()
+
+    def __deinit__(deinit self):
+        var addr = self._current.load[ordering=.acquire]()
+        var box = MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin](
+            unsafe_from_address=Int(addr)
+        )
+        _release_snapshot_box(box)
+
+    @inline(.always)
+    def acquire(mut self) -> AcceptorSnapshotGuard:
+        """Wait-free snapshot acquire: never acquires `_reload_lock`."""
+        _ = self._acquiring.fetch_add[ordering=.sequential](UInt64(1))
+        var addr = self._current.load[ordering=.sequential]()
+        var box = MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin](
+            unsafe_from_address=Int(addr)
+        )
+        _ = box[].refs.fetch_add[ordering=.relaxed](UInt64(1))
+        _ = self._acquiring.fetch_sub[ordering=.release](UInt64(1))
+        return AcceptorSnapshotGuard(box)
+
+    def _swap_and_release_old(
+        mut self,
+        new_box: MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin],
+    ):
+        var old_addr = self._current.load[ordering=.acquire]()
+        while not self._current.compare_exchange[
+            success_ordering=.sequential,
+            failure_ordering=.sequential,
+        ](old_addr, UInt64(Int(new_box))):
+            pass
+        var old_box = MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin](
+            unsafe_from_address=Int(old_addr)
+        )
+        while self._acquiring.load[ordering=.sequential]() != UInt64(0):
+            cpu_relax()
+        self._reload_lock.unlock()
+        _release_snapshot_box(old_box)
+
+    def reload(mut self, var new_config: TlsServerConfig) raises TlsError:
+        """Atomically swaps active `SniTableSnapshot` while preserving `TicketKeyRing`.
+        """
+        new_config.validate()
+
+        self._reload_lock.lock()
+        try:
+            var next_ring = self._ticket_ring.copy()
+            if new_config.enable_tickets and not next_ring:
+                next_ring = Optional(TicketKeyRing(self._backend))
+
+            var snap = SniTableSnapshot.build(
+                self._backend, new_config, next_ring
+            )
+            var new_box = _alloc_snapshot_box(snap^)
+
+            self._ticket_ring = next_ring^
+            self._config = new_config^
+            self._swap_and_release_old(new_box)
+        except err:
+            self._reload_lock.unlock()
+            raise err
+
+    def rotate_ticket_keys(
+        mut self, var new_primary: TicketKey
+    ) raises TlsError:
+        """Rotates `TicketKeyRing` and rebuilds `SniTableSnapshot` preserving active certs/config.
+        """
+        self._reload_lock.lock()
+        try:
+            var next_ring: TicketKeyRing
+            if not self._ticket_ring:
+                next_ring = TicketKeyRing(self._backend, new_primary^)
+            else:
+                next_ring = self._ticket_ring.unsafe_value().copy()
+                next_ring.rotate(new_primary^)
+
+            var ring_opt = Optional(next_ring.copy())
+            var snap = SniTableSnapshot.build(
+                self._backend, self._config, ring_opt
+            )
+            var new_box = _alloc_snapshot_box(snap^)
+
+            self._ticket_ring = Optional(next_ring^)
+            self._swap_and_release_old(new_box)
+        except err:
+            self._reload_lock.unlock()
+            raise err
+
+    @inline(.always)
+    def backend(self) -> OpenSsl3Backend:
+        return self._backend.copy()
+
+    @inline(.always)
+    def ticket_ring_total_keys(mut self) -> Int:
+        self._reload_lock.lock()
+        var n = (
+            self._ticket_ring.value().total_keys() if self._ticket_ring else 0
+        )
+        self._reload_lock.unlock()
+        return n
+
+
+# ===-----------------------------------------------------------------------===#
+# Client SSL_CTX Owner
+# ===-----------------------------------------------------------------------===#
+
+
+struct ClientSslCtxOwner(Deinitable, not Movable, Sync):
+    """Owns a client `SSL_CTX*`, its `_SslCtxExData*`, and optional `SessionCache`.
+    """
+
+    var _backend: OpenSsl3Backend
+    var ctx: Opaque
+    var _ex_data: MutPointer[SslCtxExData, MutUntrackedOrigin]
+    var _session_cache: Optional[SessionCache]
+
+    def __init__(
+        out self,
+        var backend: OpenSsl3Backend,
+        ctx: Opaque,
+        ex_data: MutPointer[SslCtxExData, MutUntrackedOrigin],
+        var session_cache: Optional[SessionCache],
+    ):
+        self._backend = backend^
+        self.ctx = ctx
+        self._ex_data = ex_data
+        self._session_cache = session_cache^
+
+    def __deinit__(deinit self):
+        ref lib = self._backend.lib()
+        lib.ssl_ctx_free(self.ctx)
+        _free_ex_data(self._ex_data)
+
+    @staticmethod
+    def build(
+        backend: OpenSsl3Backend,
+        config: TlsClientConfig,
+        var session_cache: Optional[SessionCache] = None,
+    ) raises TlsError -> Self:
+        config.validate()
+        ref lib = backend.lib()
+        _ensure_callback_abi(lib)
+        var lib_ptr = (
+            Pointer(to=lib)
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+        guard case .some(meth) = lib.tls_client_method() else:
+            _ = lib.drain_errors()
+            raise TlsError.BACKEND_UNAVAILABLE
+        guard case .some(ctx) = lib.ssl_ctx_new_ex(
+            lib.libctx(), None, meth
+        ) else:
+            _ = lib.drain_errors()
+            raise TlsError.OPENSSL_ERROR
+
+        try:
+            _apply_common_ssl_ctx_policy(lib, ctx, config.tls_config, False)
+
+            if config.verify_mode == TlsVerifyMode.INSECURE_SKIP_VERIFY:
+                lib.ssl_ctx_set_verify(ctx, SSL_VERIFY_NONE, None)
+            else:
+                _configure_trust_store(lib, ctx, config.root_store)
+                lib.ssl_ctx_set_verify(ctx, SSL_VERIFY_PEER, None)
+
+            if case .some(ref ccert) = config.client_cert:
+                _apply_cert_key_pair(lib, ctx, ccert)
+
+            var alpn_wire = encode_alpn_wire(config.tls_config.alpn_protocols)
+            if len(alpn_wire) > 0:
+                var ptr = (
+                    alpn_wire.unsafe_ptr()
+                    .as_imm()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
+                var rc = lib.ssl_ctx_set_alpn_protos(
+                    ctx, ptr, c_uint(len(alpn_wire))
+                )
+                if rc != 0:
+                    _ = lib.drain_errors()
+                    raise TlsError.INVALID_CONFIG
+
+            var cache_ptr: Optional[
+                MutPointer[SessionCacheState, MutUntrackedOrigin]
+            ] = None
+            if case .some(ref sc) = session_cache:
+                if sc.capacity() > 0 and config.session_cache.ttl.as_ns() > 0:
+                    cache_ptr = Optional(sc.state_ptr())
+                    _ = lib.ssl_ctx_ctrl(
+                        ctx,
+                        SSL_CTRL_SET_SESS_CACHE_MODE,
+                        SSL_SESS_CACHE_CLIENT
+                        | SSL_SESS_CACHE_NO_INTERNAL_STORE,
+                        None,
+                    )
+                    lib.ssl_ctx_sess_set_new_cb(
+                        ctx, _fn_to_opaque(_client_new_session_cb)
+                    )
+                else:
+                    _ = lib.ssl_ctx_ctrl(
+                        ctx,
+                        SSL_CTRL_SET_SESS_CACHE_MODE,
+                        SSL_SESS_CACHE_OFF,
+                        None,
+                    )
+            else:
+                _ = lib.ssl_ctx_ctrl(
+                    ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_OFF, None
+                )
+
+            var ex_ptr = _alloc_ex_data(
+                SslCtxExData(
+                    lib_ptr,
+                    alpn_wire^,
+                    config.tls_config.alpn_required,
+                    List[UInt8](),
+                    config.tls_config.keylog_cb,
+                    None,
+                    cache_ptr,
+                )
+            )
+            if (
+                lib.ssl_ctx_set_ex_data(
+                    ctx,
+                    lib.ssl_ctx_ex_index(),
+                    Optional(ex_ptr.unsafe_bitcast[NoneType]()),
+                )
+                != 1
+            ):
+                _ = lib.drain_errors()
+                _free_ex_data(ex_ptr)
+                raise TlsError.OPENSSL_ERROR
+
+            if config.tls_config.keylog_cb:
+                lib.ssl_ctx_set_keylog_callback(ctx, _fn_to_opaque(_keylog_cb))
+
+            return Self(backend.copy(), ctx, ex_ptr, session_cache^)
+        except err:
+            lib.ssl_ctx_free(ctx)
+            raise err

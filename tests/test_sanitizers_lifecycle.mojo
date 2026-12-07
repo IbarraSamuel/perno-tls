@@ -1,0 +1,599 @@
+"""ASan/LSan, TSan, and `alloc_spy` net-live-alloc lifecycle churn verification suite.
+
+Exercises 120+ full lifecycle cycles (after warmup) with deterministic teardown:
+  - `TlsAcceptor.reload()` `SSL_CTX` swaps & `rotate_ticket_keys_random()`
+  - Bounded client `SessionCache` LRU+TTL evictions (`SSL_SESSION_free`)
+  - `into_split()` + `reunite()` + half-close (`ClosingTlsReadHalf`/`ClosingTlsWriteHalf`)
+  - `ClosingTlsStream.abort()` on explicitly poisoned streams
+  - Multi-thread TSan stress (`TlsAcceptor` concurrent accept + reload + shared `TlsConnector` cache)
+"""
+
+from std.atomic import Atomic
+from std.collections import Array, List
+from std.memory import ArcPointer, MutOpaquePointer, MutPointer, Pointer
+from std.testing import TestSuite, assert_equal, assert_true
+from std.time import sleep
+
+from perno import (
+    Duration,
+    FiberIo,
+    IoError,
+    SockAddr,
+    TcpListener,
+    TcpStream,
+    run as perno_run,
+)
+from perno.bytes import Bytes
+from perno.io.stream import AsyncRead, AsyncWrite, read_exact
+from perno.io.traits import Io
+from perno.proactor import DefaultProactor
+from perno.sys.thread import Thread
+from perno_tls import (
+    CertKeyPair,
+    RootCertStore,
+    SessionCacheConfig,
+    SessionCacheMode,
+    SniEntry,
+    TlsAcceptor,
+    TlsClientConfig,
+    TlsConfig,
+    TlsConnector,
+    TlsError,
+    TlsListener,
+    TlsProtocolPreset,
+    TlsServerConfig,
+    TlsStream,
+    TlsVerifyMode,
+)
+from perno_tls.backend.openssl3 import OpenSsl3Backend
+from perno_tls.spi import (
+    ClientSslCtxGuard,
+    ClientSslCtxOwner,
+    ServerSnapshotController,
+    TlsSession,
+)
+from tests.support.alloc_spy_guard import AllocSpy
+from tests.support.test_certs import (
+    ALT_CERT_PEM,
+    ALT_KEY_PEM,
+    CA_CERT_PEM,
+    SERVER_KEY_PEM,
+    VALID_NOT_BEFORE_SECS,
+    WILDCARD_KEY_PEM,
+    server_chain_pem,
+    wildcard_chain_pem,
+)
+
+
+struct _PoisonMemState(Movable):
+    var write_calls: Int
+
+    def __init__(out self):
+        self.write_calls = 0
+
+
+struct _PoisonMemStream(AsyncRead, AsyncWrite, Movable):
+    var state: ArcPointer[_PoisonMemState]
+
+    def __init__(out self, state: ArcPointer[_PoisonMemState]):
+        self.state = state.copy()
+
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        _ = buf
+        return 0
+
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        self.state[].write_calls += 1
+        if self.state[].write_calls == 1:
+            return 8 if len(data) > 8 else len(data)
+        raise IoError.CONNRESET
+
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+
+def _run_poison_abort_cycle[
+    I: Io
+](
+    mut io: I,
+    backend: OpenSsl3Backend,
+    mut s_ctrl: ServerSnapshotController,
+    c_guard: ClientSslCtxGuard,
+) raises:
+    var t_now = VALID_NOT_BEFORE_SECS + 10_000
+    var s_sess = TlsSession.new_server(
+        backend, s_ctrl.acquire(), verify_time_secs=Optional(t_now)
+    )
+    var c_sess = TlsSession.new_client(
+        backend,
+        c_guard.copy(),
+        "localhost",
+        verify_mode=TlsVerifyMode.INSECURE_SKIP_VERIFY,
+        verify_time_secs=Optional(t_now),
+    )
+    for _ in range(32):
+        var cs = c_sess.handshake_step()
+        while c_sess.net_pending() > 0:
+            var rv = c_sess.net_read_view()
+            var wv = s_sess.net_write_view()
+            var n = len(rv) if len(rv) <= len(wv) else len(wv)
+            for i in range(n):
+                wv[i] = rv[i]
+            c_sess.net_read_commit(n)
+            s_sess.net_write_commit(n)
+        var ss = s_sess.handshake_step()
+        while s_sess.net_pending() > 0:
+            var rv2 = s_sess.net_read_view()
+            var wv2 = c_sess.net_write_view()
+            var n2 = len(rv2) if len(rv2) <= len(wv2) else len(wv2)
+            for i in range(n2):
+                wv2[i] = rv2[i]
+            s_sess.net_read_commit(n2)
+            c_sess.net_write_commit(n2)
+        if cs.is_done() and ss.is_done():
+            break
+
+    var pstate = ArcPointer(_PoisonMemState())
+    var tls = TlsStream[_PoisonMemStream](_PoisonMemStream(pstate), c_sess^)
+    with tls^.closing(io) as g:
+        var failed = False
+        try:
+            g.write_all(
+                io,
+                Bytes.from_static(
+                    "payload-exceeding-eight-bytes-for-poison-abort"
+                ).as_span(),
+            )
+        except:
+            failed = True
+        assert_true(failed)
+        assert_true(g.is_poisoned())
+    # __exit__ sees poisoned=True -> invokes abort() deterministically
+    _ = s_sess^
+
+
+def _run_lifecycle_batch(
+    warmup_cycles: Int,
+    cycles: Int,
+    backend: OpenSsl3Backend,
+    pair_a: CertKeyPair,
+    pair_b: CertKeyPair,
+    roots: RootCertStore,
+    mut spy: AllocSpy,
+) raises -> Int64:
+    var cfg_a = TlsServerConfig(
+        pair_a.copy(),
+        tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+    )
+    var acceptor = TlsAcceptor(cfg_a^)
+
+    var connector = TlsConnector(
+        TlsClientConfig(
+            root_store=Optional(roots.copy()),
+            session_cache=SessionCacheConfig(
+                max_entries=4,
+                ttl=Duration.secs(60),
+                mode=SessionCacheMode.SHARED,
+            ),
+            tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+        ),
+        backend=Optional(backend.copy()),
+    )
+
+    var s_ctrl = ServerSnapshotController(
+        backend.copy(), TlsServerConfig(pair_a.copy())
+    )
+    var s_ctrl_ptr = Pointer(to=s_ctrl).unsafe_origin_cast[MutUntrackedOrigin]()
+    var c_owner = ClientSslCtxOwner.build(
+        backend,
+        TlsClientConfig(verify_mode=TlsVerifyMode.INSECURE_SKIP_VERIFY),
+    )
+    var c_guard = ClientSslCtxGuard(c_owner^)
+
+    var total_cycles = warmup_cycles + cycles
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    var measured_delta: Int64 = 0
+    var delta_ptr = Pointer(to=measured_delta).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    def _entry(
+        mut io: FiberIo[DefaultProactor],
+    ) raises {
+        imm warmup_cycles,
+        imm total_cycles,
+        imm acceptor,
+        imm connector,
+        imm pair_a,
+        imm pair_b,
+        imm backend,
+        var s_ctrl_ptr,
+        imm c_guard,
+        var spy_ptr,
+        var delta_ptr,
+    } -> Bool:
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[DefaultProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises {imm total_cycles}:
+                    for i in range(total_cycles):
+                        var st = lptr[].accept(io2)
+                        var rh, wh = st^.into_split()
+                        var buf = Array[UInt8, 8](fill=UInt8(0))
+                        read_exact(rh, io2, Span(buf)[0:4])
+                        wh.write_all(io2, Span(buf)[0:4])
+                        if i % 2 == 0:
+                            var re = rh^.reunite(wh^)
+                            re^.close(io2)
+                        else:
+                            rh^.close(io2)
+                            wh^.close(io2)
+
+                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                for i in range(total_cycles):
+                    if i == warmup_cycles and spy_ptr[].active:
+                        spy_ptr[].reset()
+                    # Rotate SSL_CTX + ticket keys every cycle to churn refcounted snapshots
+                    if i % 2 == 0:
+                        var entries = List[SniEntry]()
+                        entries.append(SniEntry("*.example.com", pair_b.copy()))
+                        acceptor.reload(
+                            TlsServerConfig(
+                                pair_a.copy(),
+                                sni_entries=entries^,
+                                tls_config=TlsConfig(
+                                    preset=TlsProtocolPreset.TLS_1_3_ONLY
+                                ),
+                            )
+                        )
+                    else:
+                        acceptor.rotate_ticket_keys_random()
+
+                    # Use distinct cache keys via alternating SNI names to force LRU evictions (cap=4)
+                    var host = "localhost" if (
+                        i % 5 != 0
+                    ) else "sub.example.com"
+                    var cli = connector.connect_addr(io, addr, host)
+                    var cr, cw = cli^.into_split()
+                    cw.write_all(io, Bytes.from_static("life").as_span())
+                    var rbuf = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(cr, io, Span(rbuf)[0:4])
+                    assert_equal(
+                        String(unsafe_from_utf8=Span(rbuf)[0:4]), "life"
+                    )
+                    if i % 2 == 0:
+                        var re = cr^.reunite(cw^)
+                        re^.close(io)
+                    else:
+                        cr^.close(io)
+                        cw^.close(io)
+
+                    # Poisoned stream + abort() every cycle
+                    _run_poison_abort_cycle(io, backend, s_ctrl_ptr[], c_guard)
+
+        if spy_ptr[].active:
+            delta_ptr[] = spy_ptr[].live_delta()
+        return True
+
+    assert_true(perno_run(_entry))
+    _ = delta_ptr
+    _ = spy_ptr
+    _ = s_ctrl_ptr
+    _ = s_ctrl^
+    _ = c_guard^
+    connector.clear_cache()
+    return measured_delta
+
+
+def test_lifecycle_120_cycles_zero_leaks() raises:
+    var spy = AllocSpy()
+    var backend = OpenSsl3Backend()
+    var pair_a = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var pair_b = CertKeyPair.from_pem_bytes(
+        wildcard_chain_pem().as_bytes(),
+        WILDCARD_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var roots = RootCertStore.empty(Optional(backend.copy()))
+    _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+
+    # Compare 120 vs 240 measured full lifecycle cycles: net-live delta must
+    # stay O(1)-bounded and show zero per-cycle growth (d240 <= d120).
+    var d120 = _run_lifecycle_batch(8, 120, backend, pair_a, pair_b, roots, spy)
+    var d240 = _run_lifecycle_batch(8, 240, backend, pair_a, pair_b, roots, spy)
+    if spy.active:
+        assert_true(
+            d120 >= Int64(0) and d120 <= Int64(4) and d240 <= d120,
+            String(
+                t"expected O(1) zero-leak net-live delta across 120/240 cycles,"
+                t" got d120={d120}, d240={d240}"
+            ),
+        )
+
+    _ = roots^
+    _ = pair_b^
+    _ = pair_a^
+    _ = backend^
+    _ = spy
+
+
+# ===-----------------------------------------------------------------------===#
+# Multi-Thread TSan Stress: Concurrent Accept + Reload + Shared SessionCache
+# ===-----------------------------------------------------------------------===#
+
+
+struct _TsanServerArgs:
+    var acceptor: TlsAcceptor
+    var port: Atomic[Int32]
+    var stop_flag: Atomic[UInt8]
+    var accepted: Atomic[UInt64]
+
+    def __init__(out self, var acceptor: TlsAcceptor):
+        self.acceptor = acceptor^
+        self.port = Atomic[Int32](Int32(0))
+        self.stop_flag = Atomic[UInt8](UInt8(0))
+        self.accepted = Atomic[UInt64](UInt64(0))
+
+
+def _tsan_server_worker(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var ctx = arg.unsafe_bitcast[_TsanServerArgs]()
+    try:
+
+        def _entry(mut io: FiberIo[DefaultProactor]) raises {var ctx} -> Bool:
+            var listener = TlsListener.bind(
+                io, SockAddr.loopback(0), ctx[].acceptor.copy()
+            )
+            var p = Int32(listener.local_addr().port())
+            ctx[].port.store[ordering=.release](p)
+
+            with listener^.closing(io) as l:
+                while ctx[].stop_flag.load[ordering=.acquire]() == UInt8(0):
+                    try:
+                        var inc, _ = l[].accept_incoming(io)
+                        with inc^.handshake_closing(
+                            io, timeout=Optional(Duration.secs(2))
+                        ) as s:
+                            var buf = Array[UInt8, 8](fill=UInt8(0))
+                            var n = s.read(io, Span(buf))
+                            if n > 0:
+                                s.write_all(io, Span(buf)[0:n])
+                            _ = ctx[].accepted.fetch_add[ordering=.relaxed](
+                                UInt64(1)
+                            )
+                    except:
+                        pass
+            return True
+
+        _ = perno_run(_entry)
+    except:
+        pass
+    return arg
+
+
+struct _TsanClientArgs:
+    var connector: TlsConnector
+    var port: UInt16
+    var iters: Int
+    var ok_count: Atomic[UInt64]
+
+    def __init__(
+        out self, var connector: TlsConnector, port: UInt16, iters: Int
+    ):
+        self.connector = connector^
+        self.port = port
+        self.iters = iters
+        self.ok_count = Atomic[UInt64](UInt64(0))
+
+
+def _tsan_client_worker(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var ctx = arg.unsafe_bitcast[_TsanClientArgs]()
+    try:
+
+        def _entry(mut io: FiberIo[DefaultProactor]) raises {var ctx} -> Bool:
+            var addr = SockAddr.loopback(ctx[].port)
+            for _ in range(ctx[].iters):
+                var st = ctx[].connector.connect_addr(io, addr, "localhost")
+                with st^.closing(io) as s:
+                    s.write_all(io, Bytes.from_static("tsan").as_span())
+                    var rbuf = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(s[], io, Span(rbuf)[0:4])
+                    if String(unsafe_from_utf8=Span(rbuf)[0:4]) == "tsan":
+                        _ = ctx[].ok_count.fetch_add[ordering=.relaxed](
+                            UInt64(1)
+                        )
+            return True
+
+        _ = perno_run(_entry)
+    except:
+        pass
+    return arg
+
+
+struct _TsanReloadArgs:
+    var acceptor: TlsAcceptor
+    var pair_a: CertKeyPair
+    var pair_b: CertKeyPair
+    var stop_flag: Atomic[UInt8]
+    var reloads: Atomic[UInt64]
+
+    def __init__(
+        out self,
+        var acceptor: TlsAcceptor,
+        var pair_a: CertKeyPair,
+        var pair_b: CertKeyPair,
+    ):
+        self.acceptor = acceptor^
+        self.pair_a = pair_a^
+        self.pair_b = pair_b^
+        self.stop_flag = Atomic[UInt8](UInt8(0))
+        self.reloads = Atomic[UInt64](UInt64(0))
+
+
+def _tsan_reload_worker(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var ctx = arg.unsafe_bitcast[_TsanReloadArgs]()
+    var i = 0
+    while ctx[].stop_flag.load[ordering=.acquire]() == UInt8(0):
+        try:
+            if i % 2 == 0:
+                var entries = List[SniEntry]()
+                entries.append(SniEntry("api.perno.test", ctx[].pair_b.copy()))
+                ctx[].acceptor.reload(
+                    TlsServerConfig(
+                        ctx[].pair_a.copy(),
+                        sni_entries=entries^,
+                        tls_config=TlsConfig(
+                            preset=TlsProtocolPreset.TLS_1_3_ONLY
+                        ),
+                    )
+                )
+            else:
+                ctx[].acceptor.rotate_ticket_keys_random()
+            _ = ctx[].reloads.fetch_add[ordering=.relaxed](UInt64(1))
+        except:
+            pass
+        i += 1
+        sleep(0.002)
+    return arg
+
+
+def test_multithread_tsan_acceptor_reload_and_shared_connector() raises:
+    var backend = OpenSsl3Backend()
+    var pair_a = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var pair_b = CertKeyPair.from_pem_bytes(
+        ALT_CERT_PEM.as_bytes(),
+        ALT_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var roots = RootCertStore.empty(Optional(backend.copy()))
+    _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+
+    var acceptor = TlsAcceptor(
+        TlsServerConfig(
+            pair_a.copy(),
+            tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+        ),
+        backend=Optional(backend.copy()),
+    )
+    var connector = TlsConnector(
+        TlsClientConfig(
+            root_store=Optional(roots^),
+            session_cache=SessionCacheConfig(
+                max_entries=16,
+                ttl=Duration.secs(60),
+                mode=SessionCacheMode.SHARED,
+            ),
+            tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+        ),
+        backend=Optional(backend.copy()),
+    )
+
+    var srv_args = _TsanServerArgs(acceptor.copy())
+    var srv_thr = Thread.spawn(
+        _tsan_server_worker,
+        Pointer(to=srv_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var bound_port: Int32 = 0
+    for _ in range(200):
+        bound_port = srv_args.port.load[ordering=.acquire]()
+        if bound_port > 0:
+            break
+        sleep(0.01)
+    assert_true(bound_port > 0)
+
+    var rel_args = _TsanReloadArgs(
+        acceptor.copy(), pair_a.copy(), pair_b.copy()
+    )
+    var rel_thr = Thread.spawn(
+        _tsan_reload_worker,
+        Pointer(to=rel_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var cli_args = List[_TsanClientArgs](capacity=4)
+    for _ in range(4):
+        cli_args.append(
+            _TsanClientArgs(connector.copy(), UInt16(bound_port), 8)
+        )
+    var cli_thrs = List[Thread](capacity=4)
+    for i in range(4):
+        cli_thrs.append(
+            Thread.spawn(
+                _tsan_client_worker,
+                Pointer(to=cli_args[i])
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+        )
+
+    var total_ok: UInt64 = 0
+    for i in range(4):
+        assert_equal(cli_thrs[i].join(), Int32(0))
+        total_ok += cli_args[i].ok_count.load[ordering=.acquire]()
+
+    rel_args.stop_flag.store[ordering=.release](UInt8(1))
+    assert_equal(rel_thr.join(), Int32(0))
+
+    srv_args.stop_flag.store[ordering=.release](UInt8(1))
+    # Wake server accept() with one final connection
+    try:
+
+        def _wake(
+            mut io: FiberIo[DefaultProactor],
+        ) raises {imm bound_port, imm connector} -> Bool:
+            var st = connector.connect_addr(
+                io, SockAddr.loopback(UInt16(bound_port)), "localhost"
+            )
+            with st^.closing(io) as s:
+                s.write_all(io, Bytes.from_static("bye!").as_span())
+                var b = Array[UInt8, 8](fill=UInt8(0))
+                read_exact(s[], io, Span(b)[0:4])
+            return True
+
+        _ = perno_run(_wake)
+    except:
+        pass
+    assert_equal(srv_thr.join(), Int32(0))
+
+    assert_equal(total_ok, UInt64(32))
+    assert_true(rel_args.reloads.load[ordering=.acquire]() >= UInt64(1))
+    connector.clear_cache()
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

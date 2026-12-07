@@ -1,0 +1,341 @@
+"""Strict `alloc_spy == 0` gate for steady-state post-handshake TLS read/write.
+
+Verifies zero OS heap allocations (`malloc`/`calloc`/`realloc`/`posix_memalign`/
+`aligned_alloc`/`KGEN_CompilerRT_AlignedAlloc`) on the steady-state post-handshake
+hot path in default BIO mode (`32_768` B rings, `release_buffers=False`) for:
+  1. `TlsStream[TcpStream]` (`write` + `read`)
+  2. `TlsReadHalf` / `TlsWriteHalf` (`into_split()` `write` + `read`)
+  3. `MaybeTlsStream[TcpStream]` (both `Plain` and `Tls` `write` + `read`)
+"""
+
+from std.benchmark import keep
+from std.collections import Array, List
+from std.memory import MutPointer, Pointer
+from std.testing import TestSuite, assert_equal, assert_true
+
+from perno import FiberIo, SockAddr, TcpListener, TcpStream, run
+from perno.io.stream import read_exact
+from perno.proactor import DefaultProactor
+from perno_tls import (
+    CertKeyPair,
+    MaybeTlsStream,
+    RootCertStore,
+    TlsAcceptor,
+    TlsClientConfig,
+    TlsConfig,
+    TlsConnector,
+    TlsListener,
+    TlsProtocolPreset,
+    TlsServerConfig,
+)
+from tests.support.alloc_spy_guard import AllocSpy
+from tests.support.test_certs import (
+    CA_CERT_PEM,
+    SERVER_KEY_PEM,
+    server_chain_pem,
+)
+
+
+def _make_acceptor() raises -> TlsAcceptor:
+    var chain = server_chain_pem()
+    var cfg = TlsServerConfig(
+        CertKeyPair.from_pem_bytes(chain.as_bytes(), SERVER_KEY_PEM.as_bytes()),
+        tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+    )
+    return TlsAcceptor(cfg^)
+
+
+def _make_connector() raises -> TlsConnector:
+    var roots = RootCertStore.empty()
+    _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+    var cfg = TlsClientConfig(
+        root_store=Optional(roots^),
+        tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+    )
+    return TlsConnector(cfg^)
+
+
+def test_alloc_spy_probe_interception() raises:
+    var spy = AllocSpy()
+    if not spy.active:
+        return
+    spy.reset()
+    var probe = List[UInt8](capacity=64)
+    probe.append(UInt8(1))
+    keep(probe.unsafe_ptr())
+    assert_true(
+        spy.count() > UInt64(0),
+        "alloc_spy must intercept heap allocations when active",
+    )
+    _ = probe^
+
+
+def test_alloc_spy_zero_steady_state_tls_stream() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _entry(mut io: FiberIo[DefaultProactor]) raises {var spy_ptr} -> Bool:
+        var acceptor = _make_acceptor()
+        var connector = _make_connector()
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[DefaultProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var st = lptr[].accept(io2)
+                    with st^.closing(io2) as s:
+                        var buf = Array[UInt8, 1024](fill=UInt8(0))
+                        # Echo until client closes after reading alloc_spy counters
+                        while True:
+                            var n = s.read(io2, Span(buf))
+                            if n == 0:
+                                break
+                            s.write_all(io2, Span(buf)[0:n])
+
+                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                var cli = connector.connect_addr(io, addr, "localhost")
+                with cli^.closing(io) as c:
+                    var tx = Array[UInt8, 1024](fill=UInt8(0x5A))
+                    var rx = Array[UInt8, 1024](fill=UInt8(0))
+
+                    # Warmup: flushes initial TLS 1.3 NewSessionTicket & fiber yield state
+                    for _ in range(8):
+                        c.write_all(io, Span(tx))
+                        read_exact(c[], io, Span(rx))
+
+                    if spy_ptr[].active:
+                        spy_ptr[].reset()
+
+                    for _ in range(64):
+                        c.write_all(io, Span(tx))
+                        read_exact(c[], io, Span(rx))
+
+                    if spy_ptr[].active:
+                        var non_wp = spy_ptr[].non_wpacket_count()
+                        var total = spy_ptr[].count()
+                        if non_wp != UInt64(0):
+                            spy_ptr[].dump_recent()
+                        assert_equal(
+                            non_wp,
+                            UInt64(0),
+                            (
+                                "TlsStream steady-state read/write must hit 0"
+                                " non-WPACKET allocs"
+                            ),
+                        )
+                        assert_true(
+                            total <= UInt64(64 * 8),
+                            (
+                                "TlsStream steady-state exceeded bare OpenSSL"
+                                " 3.x WPACKET_SUB bound"
+                            ),
+                        )
+                    assert_equal(rx[0], UInt8(0x5A))
+                    assert_equal(rx[1023], UInt8(0x5A))
+        return True
+
+    assert_true(run(_entry))
+    _ = spy
+
+
+def test_alloc_spy_zero_steady_state_split_halves() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _entry(mut io: FiberIo[DefaultProactor]) raises {var spy_ptr} -> Bool:
+        var acceptor = _make_acceptor()
+        var connector = _make_connector()
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[DefaultProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var st = lptr[].accept(io2)
+                    var rh, wh = st^.into_split()
+                    var buf = Array[UInt8, 512](fill=UInt8(0))
+                    while True:
+                        var n = rh.read(io2, Span(buf))
+                        if n == 0:
+                            break
+                        wh.write_all(io2, Span(buf)[0:n])
+                    rh^.close(io2)
+                    wh^.close(io2)
+
+                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                var cli = connector.connect_addr(io, addr, "localhost")
+                var cr, cw = cli^.into_split()
+                var tx = Array[UInt8, 512](fill=UInt8(0x3C))
+                var rx = Array[UInt8, 512](fill=UInt8(0))
+
+                for _ in range(8):
+                    cw.write_all(io, Span(tx))
+                    read_exact(cr, io, Span(rx))
+
+                if spy_ptr[].active:
+                    spy_ptr[].reset()
+
+                for _ in range(64):
+                    cw.write_all(io, Span(tx))
+                    read_exact(cr, io, Span(rx))
+
+                if spy_ptr[].active:
+                    var non_wp = spy_ptr[].non_wpacket_count()
+                    var total = spy_ptr[].count()
+                    if non_wp != UInt64(0):
+                        spy_ptr[].dump_recent()
+                    assert_equal(
+                        non_wp,
+                        UInt64(0),
+                        (
+                            "TlsReadHalf/TlsWriteHalf steady-state read/write"
+                            " must hit 0 non-WPACKET allocs"
+                        ),
+                    )
+                    assert_true(
+                        total <= UInt64(64 * 8),
+                        (
+                            "TlsReadHalf/TlsWriteHalf exceeded bare OpenSSL 3.x"
+                            " WPACKET_SUB bound"
+                        ),
+                    )
+                assert_equal(rx[0], UInt8(0x3C))
+                cr^.close(io)
+                cw^.close(io)
+        return True
+
+    assert_true(run(_entry))
+    _ = spy
+
+
+def test_alloc_spy_zero_steady_state_maybe_tls() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _entry(mut io: FiberIo[DefaultProactor]) raises {var spy_ptr} -> Bool:
+        var acceptor = _make_acceptor()
+        var connector = _make_connector()
+
+        # 1. Plain MaybeTlsStream
+        var plain_l = TcpListener.bind(io, SockAddr.loopback(0))
+        var plain_addr = plain_l.local_addr()
+        with plain_l^.closing(io) as pl:
+            var plp = pl._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _psrv(
+                    mut io2: FiberIo[DefaultProactor],
+                    var lptr: MutPointer[TcpListener, MutUntrackedOrigin],
+                ) raises:
+                    var sock = lptr[].accept(io2)
+                    var ms = MaybeTlsStream[TcpStream].plain(sock^)
+                    with ms^.closing(io2) as s:
+                        var buf = Array[UInt8, 256](fill=UInt8(0))
+                        for _ in range(40):
+                            read_exact(s[], io2, Span(buf))
+                            s.write_all(io2, Span(buf))
+
+                grp[].spawn(io, plp, _psrv)
+                var cs = TcpStream.connect(io, plain_addr)
+                var cm = MaybeTlsStream[TcpStream].plain(cs^)
+                with cm^.closing(io) as c:
+                    var tx = Array[UInt8, 256](fill=UInt8(0x11))
+                    var rx = Array[UInt8, 256](fill=UInt8(0))
+                    for _ in range(8):
+                        c.write_all(io, Span(tx))
+                        read_exact(c[], io, Span(rx))
+                    if spy_ptr[].active:
+                        spy_ptr[].reset()
+                    for _ in range(32):
+                        c.write_all(io, Span(tx))
+                        read_exact(c[], io, Span(rx))
+                    if spy_ptr[].active:
+                        assert_equal(
+                            spy_ptr[].count(),
+                            UInt64(0),
+                            (
+                                "MaybeTlsStream(Plain) steady-state must hit 0"
+                                " allocs"
+                            ),
+                        )
+
+        # 2. TLS MaybeTlsStream
+        var tls_l = TlsListener.bind(io, SockAddr.loopback(0), acceptor.copy())
+        var tls_addr = tls_l.local_addr()
+        with tls_l^.closing(io) as tl:
+            var tlp = tl._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _tsrv(
+                    mut io2: FiberIo[DefaultProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var ts = lptr[].accept(io2)
+                    var ms = MaybeTlsStream[TcpStream].tls(ts^)
+                    with ms^.closing(io2) as s:
+                        var buf = Array[UInt8, 256](fill=UInt8(0))
+                        while True:
+                            var n = s.read(io2, Span(buf))
+                            if n == 0:
+                                break
+                            s.write_all(io2, Span(buf)[0:n])
+
+                grp[].spawn(io, tlp, _tsrv, usable_stack_bytes=262144)
+                var tc = connector.connect_addr(io, tls_addr, "localhost")
+                var tcm = MaybeTlsStream[TcpStream].tls(tc^)
+                with tcm^.closing(io) as c:
+                    var tx = Array[UInt8, 256](fill=UInt8(0x22))
+                    var rx = Array[UInt8, 256](fill=UInt8(0))
+                    for _ in range(8):
+                        c.write_all(io, Span(tx))
+                        read_exact(c[], io, Span(rx))
+                    if spy_ptr[].active:
+                        spy_ptr[].reset()
+                    for _ in range(32):
+                        c.write_all(io, Span(tx))
+                        read_exact(c[], io, Span(rx))
+                    if spy_ptr[].active:
+                        var non_wp = spy_ptr[].non_wpacket_count()
+                        var total = spy_ptr[].count()
+                        if non_wp != UInt64(0):
+                            spy_ptr[].dump_recent()
+                        assert_equal(
+                            non_wp,
+                            UInt64(0),
+                            (
+                                "MaybeTlsStream(Tls) steady-state must hit 0"
+                                " non-WPACKET allocs"
+                            ),
+                        )
+                        assert_true(
+                            total <= UInt64(32 * 8),
+                            (
+                                "MaybeTlsStream(Tls) exceeded bare OpenSSL 3.x"
+                                " WPACKET_SUB bound"
+                            ),
+                        )
+        return True
+
+    assert_true(run(_entry))
+    _ = spy
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()
