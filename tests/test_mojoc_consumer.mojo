@@ -15,15 +15,17 @@ from std.testing import TestSuite, assert_equal, assert_true
 from perno import (
     Duration,
     FiberIo,
+    RuntimeConfig,
     SockAddr,
     TcpListener,
     TcpStream,
-    run as perno_run,
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
 from perno.io.stream import read_exact
-from perno.proactor import DefaultProactor, SimProactor
+from perno.proactor import SimProactor
+from perno.sched import RuntimeApp
+from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_tls import (
     PERNO_TLS_VERSION,
     CertKeyPair,
@@ -196,6 +198,113 @@ def test_consumer_sim_proactor_tls_and_split() raises:
     assert_true(sim_run(_entry, strict_fds=True).into_value())
 
 
+struct _MojocLoopbackApp(RuntimeApp):
+    comptime Result = Bool
+    var spy_active: Bool
+    var has_non_wp: Bool
+    var dl_ptr: MutPointer[OwnedDLHandle, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        spy_active: Bool,
+        has_non_wp: Bool,
+        dl_ptr: MutPointer[OwnedDLHandle, MutUntrackedOrigin],
+    ):
+        self.spy_active = spy_active
+        self.has_non_wp = has_non_wp
+        self.dl_ptr = dl_ptr
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var spy_active = self.spy_active
+        var has_non_wp = self.has_non_wp
+        var dl_ptr = self.dl_ptr
+
+        def _entry(
+            mut io: FiberIo[P],
+        ) raises {imm spy_active, imm has_non_wp, var dl_ptr} -> Bool:
+            var chain = _server_chain()
+            var acceptor = TlsAcceptor(
+                TlsServerConfig(
+                    CertKeyPair.from_pem_bytes(
+                        chain.as_bytes(), _KEY_PEM.as_bytes()
+                    ),
+                    tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+                )
+            )
+            var roots = RootCertStore.empty()
+            _ = roots.add_pem_bytes(_CA_PEM.as_bytes())
+            var connector = TlsConnector(
+                TlsClientConfig(
+                    root_store=Optional(roots^),
+                    session_cache=SessionCacheConfig(
+                        max_entries=8,
+                        ttl=Duration.secs(60),
+                        mode=SessionCacheMode.SHARED,
+                    ),
+                    tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+                )
+            )
+            var listener = TlsListener.bind(
+                io, SockAddr.loopback(0), acceptor.copy()
+            )
+            var addr = listener.local_addr()
+
+            with listener^.closing(io) as l:
+                var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+                with io.scope() as grp:
+
+                    def _srv(
+                        mut io2: FiberIo[P],
+                        var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                    ) raises:
+                        var st = lptr[].accept(io2)
+                        with st^.closing(io2) as s:
+                            var buf = Array[UInt8, 256](fill=UInt8(0))
+                            while True:
+                                var n = s.read(io2, Span(buf))
+                                if n == 0:
+                                    break
+                                s.write_all(io2, Span(buf)[0:n])
+
+                    grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                    var cli = connector.connect_addr(io, addr, "localhost")
+                    with cli^.closing(io) as c:
+                        var tx = Array[UInt8, 256](fill=UInt8(0x4B))
+                        var rx = Array[UInt8, 256](fill=UInt8(0))
+                        for _ in range(8):
+                            c.write_all(io, Span(tx))
+                            read_exact(c[], io, Span(rx))
+
+                        if spy_active:
+                            var f_reset = dl_ptr[].get_function[NoneType](
+                                "perno_alloc_spy_reset"
+                            )
+                            var f_count = dl_ptr[].get_function[UInt64](
+                                "perno_alloc_spy_count"
+                            )
+                            f_reset()
+                            var probe = List[UInt8](capacity=16)
+                            probe.append(UInt8(1))
+                            keep(probe.unsafe_ptr())
+                            assert_true(f_count() > UInt64(0))
+                            _ = probe^
+
+                            f_reset()
+                            for _ in range(16):
+                                c.write_all(io, Span(tx))
+                                read_exact(c[], io, Span(rx))
+                            if has_non_wp:
+                                var f_non_wp = dl_ptr[].get_function[UInt64](
+                                    "perno_alloc_spy_non_ossl_wpacket_count"
+                                )
+                                assert_equal(f_non_wp(), UInt64(0))
+                            assert_true(f_count() <= UInt64(16 * 8))
+            return True
+
+        return rt.run_fiber(_entry)
+
+
 def test_consumer_live_loopback_and_alloc_spy() raises:
     var dl = OwnedDLHandle()
     var spy_active = dl.check_symbol(
@@ -209,91 +318,8 @@ def test_consumer_live_loopback_and_alloc_spy() raises:
 
     var has_non_wp = dl.check_symbol("perno_alloc_spy_non_ossl_wpacket_count")
     var dl_ptr = Pointer(to=dl).unsafe_origin_cast[MutUntrackedOrigin]()
-
-    def _entry(
-        mut io: FiberIo[DefaultProactor],
-    ) raises {imm spy_active, imm has_non_wp, var dl_ptr} -> Bool:
-        var chain = _server_chain()
-        var acceptor = TlsAcceptor(
-            TlsServerConfig(
-                CertKeyPair.from_pem_bytes(
-                    chain.as_bytes(), _KEY_PEM.as_bytes()
-                ),
-                tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
-            )
-        )
-        var roots = RootCertStore.empty()
-        _ = roots.add_pem_bytes(_CA_PEM.as_bytes())
-        var connector = TlsConnector(
-            TlsClientConfig(
-                root_store=Optional(roots^),
-                session_cache=SessionCacheConfig(
-                    max_entries=8,
-                    ttl=Duration.secs(60),
-                    mode=SessionCacheMode.SHARED,
-                ),
-                tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
-            )
-        )
-        var listener = TlsListener.bind(
-            io, SockAddr.loopback(0), acceptor.copy()
-        )
-        var addr = listener.local_addr()
-
-        with listener^.closing(io) as l:
-            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
-            with io.scope() as grp:
-
-                def _srv(
-                    mut io2: FiberIo[DefaultProactor],
-                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
-                ) raises:
-                    var st = lptr[].accept(io2)
-                    with st^.closing(io2) as s:
-                        var buf = Array[UInt8, 256](fill=UInt8(0))
-                        while True:
-                            var n = s.read(io2, Span(buf))
-                            if n == 0:
-                                break
-                            s.write_all(io2, Span(buf)[0:n])
-
-                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
-
-                var cli = connector.connect_addr(io, addr, "localhost")
-                with cli^.closing(io) as c:
-                    var tx = Array[UInt8, 256](fill=UInt8(0x4B))
-                    var rx = Array[UInt8, 256](fill=UInt8(0))
-                    for _ in range(8):
-                        c.write_all(io, Span(tx))
-                        read_exact(c[], io, Span(rx))
-
-                    if spy_active:
-                        var f_reset = dl_ptr[].get_function[NoneType](
-                            "perno_alloc_spy_reset"
-                        )
-                        var f_count = dl_ptr[].get_function[UInt64](
-                            "perno_alloc_spy_count"
-                        )
-                        f_reset()
-                        var probe = List[UInt8](capacity=16)
-                        probe.append(UInt8(1))
-                        keep(probe.unsafe_ptr())
-                        assert_true(f_count() > UInt64(0))
-                        _ = probe^
-
-                        f_reset()
-                        for _ in range(16):
-                            c.write_all(io, Span(tx))
-                            read_exact(c[], io, Span(rx))
-                        if has_non_wp:
-                            var f_non_wp = dl_ptr[].get_function[UInt64](
-                                "perno_alloc_spy_non_ossl_wpacket_count"
-                            )
-                            assert_equal(f_non_wp(), UInt64(0))
-                        assert_true(f_count() <= UInt64(16 * 8))
-        return True
-
-    assert_true(perno_run(_entry))
+    var app = _MojocLoopbackApp(spy_active, has_non_wp, dl_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = dl^
 
 

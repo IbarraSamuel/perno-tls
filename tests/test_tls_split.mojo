@@ -6,16 +6,17 @@ from perno import (
     Duration,
     FiberIo,
     IoError,
+    RuntimeConfig,
     SockAddr,
     TcpStream,
-    run,
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
 from perno.io.stream import AsyncRead, AsyncWrite, read_exact
 from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
 from perno.io.traits import Io
-from perno.proactor import DefaultProactor, Proactor, SimProactor
+from perno.proactor import SimProactor
+from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_tls import (
     CertKeyPair,
     RootCertStore,
@@ -338,113 +339,113 @@ def test_split_reunite_mismatch_and_custom_splittable() raises:
 comptime _DUPLEX_BYTES: Int = 48 * 1024
 
 
-def test_concurrent_duplex_and_key_update_sim_and_live() raises:
-    def _run_duplex[P: Proactor](mut io: FiberIo[P]) raises -> Bool:
-        var acceptor = _make_tls13_acceptor()
-        var connector = _make_tls13_connector()
-        var listener = TlsListener.bind(
-            io, SockAddr.loopback(0), acceptor.copy()
-        )
-        var addr = listener.local_addr()
+def _run_duplex[P: Proactor](mut io: FiberIo[P]) raises -> Bool:
+    var acceptor = _make_tls13_acceptor()
+    var connector = _make_tls13_connector()
+    var listener = TlsListener.bind(io, SockAddr.loopback(0), acceptor.copy())
+    var addr = listener.local_addr()
 
-        var total_bytes = _DUPLEX_BYTES
+    var total_bytes = _DUPLEX_BYTES
 
-        with listener^.closing(io) as l:
-            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
-            with io.scope() as grp:
+    with listener^.closing(io) as l:
+        var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+        with io.scope() as grp:
 
-                def _server_task(
-                    mut io2: FiberIo[P],
-                    var lp_arg: MutPointer[TlsListener, MutUntrackedOrigin],
-                ) raises:
-                    var st = lp_arg[].accept(io2)
-                    var rh, wh = st^.into_split()
+            def _server_task(
+                mut io2: FiberIo[P],
+                var lp_arg: MutPointer[TlsListener, MutUntrackedOrigin],
+            ) raises:
+                var st = lp_arg[].accept(io2)
+                var rh, wh = st^.into_split()
 
-                    with io2.scope() as sgrp:
+                with io2.scope() as sgrp:
 
-                        def _srv_writer(
-                            mut io3: FiberIo[P],
-                            var wh_loc: TlsWriteHalf[
-                                OwnedReadHalf, OwnedWriteHalf
-                            ],
-                        ) raises:
-                            with wh_loc^.closing(io3) as w:
-                                var payload = Bytes.from_static(
-                                    "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS"
-                                )
-                                var sent = 0
-                                var half = _DUPLEX_BYTES // 2
-                                while sent < half:
-                                    w.write_all(io3, payload.as_span())
-                                    sent += len(payload)
-                                w[].key_update(io3, request_peer_update=True)
-                                while sent < _DUPLEX_BYTES:
-                                    w.write_all(io3, payload.as_span())
-                                    sent += len(payload)
-
-                        sgrp[].spawn(
-                            io2, wh^, _srv_writer, usable_stack_bytes=262144
-                        )
-
-                        with rh^.closing(io2) as r:
-                            var buf = Array[UInt8, 4096](fill=UInt8(0))
-                            var got = 0
-                            while got < _DUPLEX_BYTES:
-                                var n = r.read(io2, Span(buf))
-                                if n == 0:
-                                    break
-                                got += n
-                            assert_equal(got, _DUPLEX_BYTES)
-
-                grp[].spawn(io, lp, _server_task, usable_stack_bytes=262144)
-
-                var cli = connector.connect_addr(io, addr, "localhost")
-                var crh, cwh = cli^.into_split()
-                with io.scope() as cgrp:
-
-                    def _cli_writer(
-                        mut io2: FiberIo[P],
+                    def _srv_writer(
+                        mut io3: FiberIo[P],
                         var wh_loc: TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf],
                     ) raises:
-                        with wh_loc^.closing(io2) as w:
+                        with wh_loc^.closing(io3) as w:
                             var payload = Bytes.from_static(
-                                "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+                                "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS"
                             )
                             var sent = 0
-                            var third = _DUPLEX_BYTES // 3
-                            while sent < third:
-                                w.write_all(io2, payload.as_span())
+                            var half = _DUPLEX_BYTES // 2
+                            while sent < half:
+                                w.write_all(io3, payload.as_span())
                                 sent += len(payload)
-                            w[].key_update(io2, request_peer_update=True)
+                            w[].key_update(io3, request_peer_update=True)
                             while sent < _DUPLEX_BYTES:
-                                w.write_all(io2, payload.as_span())
+                                w.write_all(io3, payload.as_span())
                                 sent += len(payload)
 
-                    cgrp[].spawn(
-                        io, cwh^, _cli_writer, usable_stack_bytes=262144
+                    sgrp[].spawn(
+                        io2, wh^, _srv_writer, usable_stack_bytes=262144
                     )
 
-                    # Concurrent reader yields inside read() WITHOUT blocking writer or key_update!
-                    with crh^.closing(io) as r:
+                    with rh^.closing(io2) as r:
                         var buf = Array[UInt8, 4096](fill=UInt8(0))
                         var got = 0
-                        while got < total_bytes:
-                            var n = r.read(io, Span(buf))
+                        while got < _DUPLEX_BYTES:
+                            var n = r.read(io2, Span(buf))
                             if n == 0:
                                 break
                             got += n
-                        assert_equal(got, total_bytes)
-        return True
+                        assert_equal(got, _DUPLEX_BYTES)
 
+            grp[].spawn(io, lp, _server_task, usable_stack_bytes=262144)
+
+            var cli = connector.connect_addr(io, addr, "localhost")
+            var crh, cwh = cli^.into_split()
+            with io.scope() as cgrp:
+
+                def _cli_writer(
+                    mut io2: FiberIo[P],
+                    var wh_loc: TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf],
+                ) raises:
+                    with wh_loc^.closing(io2) as w:
+                        var payload = Bytes.from_static(
+                            "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+                        )
+                        var sent = 0
+                        var third = _DUPLEX_BYTES // 3
+                        while sent < third:
+                            w.write_all(io2, payload.as_span())
+                            sent += len(payload)
+                        w[].key_update(io2, request_peer_update=True)
+                        while sent < _DUPLEX_BYTES:
+                            w.write_all(io2, payload.as_span())
+                            sent += len(payload)
+
+                cgrp[].spawn(io, cwh^, _cli_writer, usable_stack_bytes=262144)
+
+                # Concurrent reader yields inside read() WITHOUT blocking writer or key_update!
+                with crh^.closing(io) as r:
+                    var buf = Array[UInt8, 4096](fill=UInt8(0))
+                    var got = 0
+                    while got < total_bytes:
+                        var n = r.read(io, Span(buf))
+                        if n == 0:
+                            break
+                        got += n
+                    assert_equal(got, total_bytes)
+    return True
+
+
+def _run_duplex_live[P: Proactor](mut rt: Runtime[P]) raises -> Bool:
+    return rt.run_fiber(_run_duplex[P])
+
+
+def test_concurrent_duplex_and_key_update_sim_and_live() raises:
     def _sim_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
         _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
         return _run_duplex(io)
 
-    def _live_entry(mut io: FiberIo[DefaultProactor]) raises -> Bool:
-        return _run_duplex(io)
-
     assert_true(sim_run(_sim_entry, strict_fds=True).into_value())
-    assert_true(run(_live_entry))
+    assert_true(
+        with_default_runtime[Bool, _run_duplex_live](
+            RuntimeConfig(num_p_shards=1)
+        )
+    )
 
 
 def test_split_poison_propagation_and_abort() raises:

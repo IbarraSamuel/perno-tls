@@ -27,15 +27,16 @@ from perno import (
     Duration,
     FiberIo,
     IoError,
+    RuntimeConfig,
     SockAddr,
     StopToken,
     TcpListener,
     TcpStream,
-    run as perno_run,
 )
 from perno.bytes import Bytes
 from perno.io.stream import read_exact
-from perno.proactor import DefaultProactor
+from perno.sched import RuntimeApp
+from perno.spi import Proactor, Runtime, with_default_runtime
 from perno.sys.thread import Thread
 from perno_tls import (
     CertKeyPair,
@@ -181,13 +182,19 @@ struct _ServerRunnerArgs:
         self.saw_mtls_subject = Atomic[UInt8](UInt8(0))
 
 
-def _server_worker(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
-    var ctx = arg.unsafe_bitcast[_ServerRunnerArgs]()
-    try:
+struct _ServerWorkerApp(RuntimeApp):
+    comptime Result = Bool
+    var ctx: MutPointer[_ServerRunnerArgs, MutUntrackedOrigin]
 
-        def _entry(mut io: FiberIo[DefaultProactor]) raises {var ctx} -> Bool:
+    def __init__(
+        out self, ctx: MutPointer[_ServerRunnerArgs, MutUntrackedOrigin]
+    ):
+        self.ctx = ctx
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var ctx = self.ctx
+
+        def _entry(mut io: FiberIo[P]) raises {var ctx} -> Bool:
             var def_pair = CertKeyPair.from_pem_bytes(
                 server_chain_pem().as_bytes(), SERVER_KEY_PEM.as_bytes()
             )
@@ -262,7 +269,16 @@ def _server_worker(
                         pass
             return True
 
-        _ = perno_run(_entry)
+        return rt.run_fiber(_entry)
+
+
+def _server_worker(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var ctx = arg.unsafe_bitcast[_ServerRunnerArgs]()
+    try:
+        var app = _ServerWorkerApp(ctx)
+        _ = with_default_runtime(app, RuntimeConfig(num_p_shards=1))
     except:
         ctx[].failed.store[ordering=.release](UInt8(1))
     return arg
@@ -419,18 +435,26 @@ def _s_server_worker(
     return arg
 
 
-def _reserve_loopback_port() raises -> UInt16:
-    def _entry(mut io: FiberIo[DefaultProactor]) raises -> UInt16:
+def _reserve_loopback_port_fn[P: Proactor](mut rt: Runtime[P]) raises -> UInt16:
+    def _entry(mut io: FiberIo[P]) raises -> UInt16:
         var l = TcpListener.bind(io, SockAddr.loopback(0))
         var p = l.local_addr().port()
         l^.close(io)
         return p
 
-    return perno_run(_entry)
+    return rt.run_fiber(_entry)
 
 
-def _connect_with_retry(
-    mut io: FiberIo[DefaultProactor],
+def _reserve_loopback_port() raises -> UInt16:
+    return with_default_runtime[UInt16, _reserve_loopback_port_fn](
+        RuntimeConfig(num_p_shards=1)
+    )
+
+
+def _connect_with_retry[
+    P: Proactor
+](
+    mut io: FiberIo[P],
     connector: TlsConnector,
     addr: SockAddr,
     server_name: StringSpan,
@@ -448,33 +472,17 @@ def _connect_with_retry(
     raise TlsError.HANDSHAKE_FAILED
 
 
-def test_perno_tls_client_against_openssl_s_server() raises:
-    _assert_openssl_3()
-    _setup_fixtures()
-    try:
-        var srv_leaf = String(_INTEROP_DIR, "/server_leaf.pem")
-        var srv_chain = String(_INTEROP_DIR, "/intermediate.pem")
-        var srv_key = String(_INTEROP_DIR, "/server_key.pem")
-        var ca_path = String(_INTEROP_DIR, "/ca.pem")
-        var ocsp_path = String(_INTEROP_DIR, "/ocsp.der")
+struct _Cli1App(RuntimeApp):
+    comptime Result = Bool
+    var port1: UInt16
 
-        # 1. s_server accepting 2 connections (TLS 1.3 + TLS 1.2) with ALPN + OCSP + -rev echo
-        var port1 = _reserve_loopback_port()
-        var cmd1 = String(
-            t"openssl s_server -accept 127.0.0.1:{port1} -cert"
-            t" {srv_leaf} -cert_chain {srv_chain} -key {srv_key} -CAfile"
-            t" {ca_path} -alpn h2,http/1.1 -status_file {ocsp_path} -rev"
-            t" -naccept 2 -quiet 2>&1"
-        )
-        var s_arg1 = _SServerCmdArgs(cmd1^)
-        var s_thr1 = Thread.spawn(
-            _s_server_worker,
-            Pointer(to=s_arg1)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
-        )
+    def __init__(out self, port1: UInt16):
+        self.port1 = port1
 
-        def _cli1(mut io: FiberIo[DefaultProactor]) raises {var port1} -> Bool:
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var port1 = self.port1
+
+        def _cli1(mut io: FiberIo[P]) raises {var port1} -> Bool:
             var roots = RootCertStore.empty()
             _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
 
@@ -523,9 +531,76 @@ def test_perno_tls_client_against_openssl_s_server() raises:
                 assert_equal(String(unsafe_from_utf8=Span(rbuf)[0:5]), "dcba\n")
             return True
 
+        return rt.run_fiber(_cli1)
+
+
+struct _CliMtlsApp(RuntimeApp):
+    comptime Result = Bool
+    var port2: UInt16
+
+    def __init__(out self, port2: UInt16):
+        self.port2 = port2
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var port2 = self.port2
+
+        def _cli_mtls(mut io: FiberIo[P]) raises {var port2} -> Bool:
+            var roots = RootCertStore.empty()
+            _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+            var c_pair = CertKeyPair.from_pem_bytes(
+                CLIENT_CERT_PEM.as_bytes(), CLIENT_KEY_PEM.as_bytes()
+            )
+            var cfg = TlsClientConfig(
+                root_store=Optional(roots^),
+                client_cert=Optional(c_pair^),
+            )
+            var conn = TlsConnector(cfg^)
+            var st = _connect_with_retry(
+                io, conn, SockAddr.loopback(port2), "localhost"
+            )
+            with st^.closing(io) as s:
+                assert_true(s.connection_info().peer_verified)
+                s.write_all(io, Bytes.from_static("mtls!\n").as_span())
+                var rbuf = Array[UInt8, 16](fill=UInt8(0))
+                read_exact(s[], io, Span(rbuf)[0:6])
+                assert_equal(
+                    String(unsafe_from_utf8=Span(rbuf)[0:6]), "!sltm\n"
+                )
+            return True
+
+        return rt.run_fiber(_cli_mtls)
+
+
+def test_perno_tls_client_against_openssl_s_server() raises:
+    _assert_openssl_3()
+    _setup_fixtures()
+    try:
+        var srv_leaf = String(_INTEROP_DIR, "/server_leaf.pem")
+        var srv_chain = String(_INTEROP_DIR, "/intermediate.pem")
+        var srv_key = String(_INTEROP_DIR, "/server_key.pem")
+        var ca_path = String(_INTEROP_DIR, "/ca.pem")
+        var ocsp_path = String(_INTEROP_DIR, "/ocsp.der")
+
+        # 1. s_server accepting 2 connections (TLS 1.3 + TLS 1.2) with ALPN + OCSP + -rev echo
+        var port1 = _reserve_loopback_port()
+        var cmd1 = String(
+            t"openssl s_server -accept 127.0.0.1:{port1} -cert"
+            t" {srv_leaf} -cert_chain {srv_chain} -key {srv_key} -CAfile"
+            t" {ca_path} -alpn h2,http/1.1 -status_file {ocsp_path} -rev"
+            t" -naccept 2 -quiet 2>&1"
+        )
+        var s_arg1 = _SServerCmdArgs(cmd1^)
+        var s_thr1 = Thread.spawn(
+            _s_server_worker,
+            Pointer(to=s_arg1)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
         var ok1: Bool
         try:
-            ok1 = perno_run(_cli1)
+            var app1 = _Cli1App(port1)
+            ok1 = with_default_runtime(app1, RuntimeConfig(num_p_shards=1))
         except err:
             assert_equal(s_thr1.join(), Int32(0))
             raise Error(
@@ -553,35 +628,10 @@ def test_perno_tls_client_against_openssl_s_server() raises:
             .unsafe_origin_cast[MutUntrackedOrigin](),
         )
 
-        def _cli_mtls(
-            mut io: FiberIo[DefaultProactor],
-        ) raises {var port2} -> Bool:
-            var roots = RootCertStore.empty()
-            _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
-            var c_pair = CertKeyPair.from_pem_bytes(
-                CLIENT_CERT_PEM.as_bytes(), CLIENT_KEY_PEM.as_bytes()
-            )
-            var cfg = TlsClientConfig(
-                root_store=Optional(roots^),
-                client_cert=Optional(c_pair^),
-            )
-            var conn = TlsConnector(cfg^)
-            var st = _connect_with_retry(
-                io, conn, SockAddr.loopback(port2), "localhost"
-            )
-            with st^.closing(io) as s:
-                assert_true(s.connection_info().peer_verified)
-                s.write_all(io, Bytes.from_static("mtls!\n").as_span())
-                var rbuf = Array[UInt8, 16](fill=UInt8(0))
-                read_exact(s[], io, Span(rbuf)[0:6])
-                assert_equal(
-                    String(unsafe_from_utf8=Span(rbuf)[0:6]), "!sltm\n"
-                )
-            return True
-
         var ok2: Bool
         try:
-            ok2 = perno_run(_cli_mtls)
+            var app2 = _CliMtlsApp(port2)
+            ok2 = with_default_runtime(app2, RuntimeConfig(num_p_shards=1))
         except err:
             assert_equal(s_thr2.join(), Int32(0))
             raise Error(

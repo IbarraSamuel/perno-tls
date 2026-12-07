@@ -7,12 +7,12 @@ from perno import (
     Duration,
     FiberIo,
     IoError,
+    RuntimeConfig,
     SockAddr,
     StopSource,
     StopToken,
     TcpListener,
     TcpStream,
-    run,
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
@@ -25,7 +25,8 @@ from perno.io.stream import (
 )
 from perno.io.tcp import StreamHandle
 from perno.io.traits import Io
-from perno.proactor import DefaultProactor, SimProactor
+from perno.proactor import SimProactor
+from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_tls import (
     CertKeyPair,
     ClientAuthMode,
@@ -263,8 +264,10 @@ def test_sim_tcp_listener_connector_and_bufchain() raises:
     assert_true(res^.into_value())
 
 
-def test_live_loopback_sni_and_session_resumption() raises:
-    def _entry(mut io: FiberIo[DefaultProactor]) raises -> Bool:
+def _run_live_loopback_sni_resumption[
+    P: Proactor
+](mut rt: Runtime[P]) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises -> Bool:
         var s_chain = server_chain_pem()
         var acceptor = _make_acceptor(
             s_chain, SERVER_KEY_PEM, with_sni_alt=True
@@ -281,7 +284,7 @@ def test_live_loopback_sni_and_session_resumption() raises:
             with io.scope() as grp:
 
                 def _server_task(
-                    mut io2: FiberIo[DefaultProactor],
+                    mut io2: FiberIo[P],
                     var lp: MutPointer[TlsListener, MutUntrackedOrigin],
                 ) raises:
                     for _ in range(3):
@@ -327,7 +330,15 @@ def test_live_loopback_sni_and_session_resumption() raises:
                     read_exact(c3[], io, Span(rbuf3)[0:4])
         return True
 
-    assert_true(run(_entry))
+    return rt.run_fiber(_entry)
+
+
+def test_live_loopback_sni_and_session_resumption() raises:
+    assert_true(
+        with_default_runtime[Bool, _run_live_loopback_sni_resumption](
+            RuntimeConfig(num_p_shards=1)
+        )
+    )
 
 
 def test_dst_clock_hook_expired_and_valid() raises:

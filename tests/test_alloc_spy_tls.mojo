@@ -13,9 +13,10 @@ from std.collections import Array, List
 from std.memory import MutPointer, Pointer
 from std.testing import TestSuite, assert_equal, assert_true
 
-from perno import FiberIo, SockAddr, TcpListener, TcpStream, run
+from perno import FiberIo, RuntimeConfig, SockAddr, TcpListener, TcpStream
 from perno.io.stream import read_exact
-from perno.proactor import DefaultProactor
+from perno.sched import RuntimeApp
+from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_tls import (
     CertKeyPair,
     MaybeTlsStream,
@@ -70,11 +71,13 @@ def test_alloc_spy_probe_interception() raises:
     _ = probe^
 
 
-def test_alloc_spy_zero_steady_state_tls_stream() raises:
-    var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
-
-    def _entry(mut io: FiberIo[DefaultProactor]) raises {var spy_ptr} -> Bool:
+def _run_zero_steady_state_tls_stream[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var acceptor = _make_acceptor()
         var connector = _make_connector()
         var listener = TlsListener.bind(
@@ -87,7 +90,7 @@ def test_alloc_spy_zero_steady_state_tls_stream() raises:
             with io.scope() as grp:
 
                 def _srv(
-                    mut io2: FiberIo[DefaultProactor],
+                    mut io2: FiberIo[P],
                     var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
                 ) raises:
                     var st = lptr[].accept(io2)
@@ -143,15 +146,16 @@ def test_alloc_spy_zero_steady_state_tls_stream() raises:
                     assert_equal(rx[1023], UInt8(0x5A))
         return True
 
-    assert_true(run(_entry))
-    _ = spy
+    return rt.run_fiber(_entry)
 
 
-def test_alloc_spy_zero_steady_state_split_halves() raises:
-    var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
-
-    def _entry(mut io: FiberIo[DefaultProactor]) raises {var spy_ptr} -> Bool:
+def _run_zero_steady_state_split_halves[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var acceptor = _make_acceptor()
         var connector = _make_connector()
         var listener = TlsListener.bind(
@@ -164,7 +168,7 @@ def test_alloc_spy_zero_steady_state_split_halves() raises:
             with io.scope() as grp:
 
                 def _srv(
-                    mut io2: FiberIo[DefaultProactor],
+                    mut io2: FiberIo[P],
                     var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
                 ) raises:
                     var st = lptr[].accept(io2)
@@ -221,15 +225,16 @@ def test_alloc_spy_zero_steady_state_split_halves() raises:
                 cw^.close(io)
         return True
 
-    assert_true(run(_entry))
-    _ = spy
+    return rt.run_fiber(_entry)
 
 
-def test_alloc_spy_zero_steady_state_maybe_tls() raises:
-    var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
-
-    def _entry(mut io: FiberIo[DefaultProactor]) raises {var spy_ptr} -> Bool:
+def _run_zero_steady_state_maybe_tls[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var acceptor = _make_acceptor()
         var connector = _make_connector()
 
@@ -241,7 +246,7 @@ def test_alloc_spy_zero_steady_state_maybe_tls() raises:
             with io.scope() as grp:
 
                 def _psrv(
-                    mut io2: FiberIo[DefaultProactor],
+                    mut io2: FiberIo[P],
                     var lptr: MutPointer[TcpListener, MutUntrackedOrigin],
                 ) raises:
                     var sock = lptr[].accept(io2)
@@ -284,7 +289,7 @@ def test_alloc_spy_zero_steady_state_maybe_tls() raises:
             with io.scope() as grp:
 
                 def _tsrv(
-                    mut io2: FiberIo[DefaultProactor],
+                    mut io2: FiberIo[P],
                     var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
                 ) raises:
                     var ts = lptr[].accept(io2)
@@ -333,7 +338,51 @@ def test_alloc_spy_zero_steady_state_maybe_tls() raises:
                         )
         return True
 
-    assert_true(run(_entry))
+    return rt.run_fiber(_entry)
+
+
+struct _AllocSpyApp(RuntimeApp):
+    comptime Result = Bool
+    var mode: Int
+    var spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        mode: Int,
+        spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    ):
+        self.mode = mode
+        self.spy_ptr = spy_ptr
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        if self.mode == 0:
+            return _run_zero_steady_state_tls_stream[P](rt, self.spy_ptr)
+        elif self.mode == 1:
+            return _run_zero_steady_state_split_halves[P](rt, self.spy_ptr)
+        return _run_zero_steady_state_maybe_tls[P](rt, self.spy_ptr)
+
+
+def test_alloc_spy_zero_steady_state_tls_stream() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app = _AllocSpyApp(0, spy_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def test_alloc_spy_zero_steady_state_split_halves() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app = _AllocSpyApp(1, spy_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def test_alloc_spy_zero_steady_state_maybe_tls() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app = _AllocSpyApp(2, spy_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
 
 

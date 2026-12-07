@@ -18,15 +18,16 @@ from perno import (
     Duration,
     FiberIo,
     IoError,
+    RuntimeConfig,
     SockAddr,
     TcpListener,
     TcpStream,
-    run as perno_run,
 )
 from perno.bytes import Bytes
 from perno.io.stream import AsyncRead, AsyncWrite, read_exact
 from perno.io.traits import Io
-from perno.proactor import DefaultProactor
+from perno.sched import RuntimeApp
+from perno.spi import Proactor, Runtime, with_default_runtime
 from perno.sys.thread import Thread
 from perno_tls import (
     CertKeyPair,
@@ -159,6 +160,154 @@ def _run_poison_abort_cycle[
     _ = s_sess^
 
 
+struct _LifecycleBatchApp(RuntimeApp):
+    comptime Result = Bool
+    var warmup_cycles: Int
+    var total_cycles: Int
+    var acceptor: TlsAcceptor
+    var connector: TlsConnector
+    var pair_a: CertKeyPair
+    var pair_b: CertKeyPair
+    var backend: OpenSsl3Backend
+    var s_ctrl_ptr: MutPointer[ServerSnapshotController, MutUntrackedOrigin]
+    var c_guard: ClientSslCtxGuard
+    var spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin]
+    var delta_ptr: MutPointer[Int64, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        warmup_cycles: Int,
+        total_cycles: Int,
+        var acceptor: TlsAcceptor,
+        var connector: TlsConnector,
+        var pair_a: CertKeyPair,
+        var pair_b: CertKeyPair,
+        var backend: OpenSsl3Backend,
+        s_ctrl_ptr: MutPointer[ServerSnapshotController, MutUntrackedOrigin],
+        var c_guard: ClientSslCtxGuard,
+        spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+        delta_ptr: MutPointer[Int64, MutUntrackedOrigin],
+    ):
+        self.warmup_cycles = warmup_cycles
+        self.total_cycles = total_cycles
+        self.acceptor = acceptor^
+        self.connector = connector^
+        self.pair_a = pair_a^
+        self.pair_b = pair_b^
+        self.backend = backend^
+        self.s_ctrl_ptr = s_ctrl_ptr
+        self.c_guard = c_guard^
+        self.spy_ptr = spy_ptr
+        self.delta_ptr = delta_ptr
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var warmup_cycles = self.warmup_cycles
+        var total_cycles = self.total_cycles
+        var acceptor = self.acceptor.copy()
+        var connector = self.connector.copy()
+        var pair_a = self.pair_a.copy()
+        var pair_b = self.pair_b.copy()
+        var backend = self.backend.copy()
+        var s_ctrl_ptr = self.s_ctrl_ptr
+        var c_guard = self.c_guard.copy()
+        var spy_ptr = self.spy_ptr
+        var delta_ptr = self.delta_ptr
+
+        def _entry(
+            mut io: FiberIo[P],
+        ) raises {
+            imm warmup_cycles,
+            imm total_cycles,
+            imm acceptor,
+            imm connector,
+            imm pair_a,
+            imm pair_b,
+            imm backend,
+            var s_ctrl_ptr,
+            imm c_guard,
+            var spy_ptr,
+            var delta_ptr,
+        } -> Bool:
+            var listener = TlsListener.bind(
+                io, SockAddr.loopback(0), acceptor.copy()
+            )
+            var addr = listener.local_addr()
+
+            with listener^.closing(io) as l:
+                var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+                with io.scope() as grp:
+
+                    def _srv(
+                        mut io2: FiberIo[P],
+                        var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                    ) raises {imm total_cycles}:
+                        for i in range(total_cycles):
+                            var st = lptr[].accept(io2)
+                            var rh, wh = st^.into_split()
+                            var buf = Array[UInt8, 8](fill=UInt8(0))
+                            read_exact(rh, io2, Span(buf)[0:4])
+                            wh.write_all(io2, Span(buf)[0:4])
+                            if i % 2 == 0:
+                                var re = rh^.reunite(wh^)
+                                re^.close(io2)
+                            else:
+                                rh^.close(io2)
+                                wh^.close(io2)
+
+                    grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                    for i in range(total_cycles):
+                        if i == warmup_cycles and spy_ptr[].active:
+                            spy_ptr[].reset()
+                        # Rotate SSL_CTX + ticket keys every cycle to churn refcounted snapshots
+                        if i % 2 == 0:
+                            var entries = List[SniEntry]()
+                            entries.append(
+                                SniEntry("*.example.com", pair_b.copy())
+                            )
+                            acceptor.reload(
+                                TlsServerConfig(
+                                    pair_a.copy(),
+                                    sni_entries=entries^,
+                                    tls_config=TlsConfig(
+                                        preset=TlsProtocolPreset.TLS_1_3_ONLY
+                                    ),
+                                )
+                            )
+                        else:
+                            acceptor.rotate_ticket_keys_random()
+
+                        # Use distinct cache keys via alternating SNI names to force LRU evictions (cap=4)
+                        var host = "localhost" if (
+                            i % 5 != 0
+                        ) else "sub.example.com"
+                        var cli = connector.connect_addr(io, addr, host)
+                        var cr, cw = cli^.into_split()
+                        cw.write_all(io, Bytes.from_static("life").as_span())
+                        var rbuf = Array[UInt8, 8](fill=UInt8(0))
+                        read_exact(cr, io, Span(rbuf)[0:4])
+                        assert_equal(
+                            String(unsafe_from_utf8=Span(rbuf)[0:4]), "life"
+                        )
+                        if i % 2 == 0:
+                            var re = cr^.reunite(cw^)
+                            re^.close(io)
+                        else:
+                            cr^.close(io)
+                            cw^.close(io)
+
+                        # Poisoned stream + abort() every cycle
+                        _run_poison_abort_cycle(
+                            io, backend, s_ctrl_ptr[], c_guard
+                        )
+
+            if spy_ptr[].active:
+                delta_ptr[] = spy_ptr[].live_delta()
+            return True
+
+        return rt.run_fiber(_entry)
+
+
 def _run_lifecycle_batch(
     warmup_cycles: Int,
     cycles: Int,
@@ -204,101 +353,24 @@ def _run_lifecycle_batch(
     var delta_ptr = Pointer(to=measured_delta).unsafe_origin_cast[
         MutUntrackedOrigin
     ]()
-
-    def _entry(
-        mut io: FiberIo[DefaultProactor],
-    ) raises {
-        imm warmup_cycles,
-        imm total_cycles,
-        imm acceptor,
-        imm connector,
-        imm pair_a,
-        imm pair_b,
-        imm backend,
-        var s_ctrl_ptr,
-        imm c_guard,
-        var spy_ptr,
-        var delta_ptr,
-    } -> Bool:
-        var listener = TlsListener.bind(
-            io, SockAddr.loopback(0), acceptor.copy()
-        )
-        var addr = listener.local_addr()
-
-        with listener^.closing(io) as l:
-            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
-            with io.scope() as grp:
-
-                def _srv(
-                    mut io2: FiberIo[DefaultProactor],
-                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
-                ) raises {imm total_cycles}:
-                    for i in range(total_cycles):
-                        var st = lptr[].accept(io2)
-                        var rh, wh = st^.into_split()
-                        var buf = Array[UInt8, 8](fill=UInt8(0))
-                        read_exact(rh, io2, Span(buf)[0:4])
-                        wh.write_all(io2, Span(buf)[0:4])
-                        if i % 2 == 0:
-                            var re = rh^.reunite(wh^)
-                            re^.close(io2)
-                        else:
-                            rh^.close(io2)
-                            wh^.close(io2)
-
-                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
-
-                for i in range(total_cycles):
-                    if i == warmup_cycles and spy_ptr[].active:
-                        spy_ptr[].reset()
-                    # Rotate SSL_CTX + ticket keys every cycle to churn refcounted snapshots
-                    if i % 2 == 0:
-                        var entries = List[SniEntry]()
-                        entries.append(SniEntry("*.example.com", pair_b.copy()))
-                        acceptor.reload(
-                            TlsServerConfig(
-                                pair_a.copy(),
-                                sni_entries=entries^,
-                                tls_config=TlsConfig(
-                                    preset=TlsProtocolPreset.TLS_1_3_ONLY
-                                ),
-                            )
-                        )
-                    else:
-                        acceptor.rotate_ticket_keys_random()
-
-                    # Use distinct cache keys via alternating SNI names to force LRU evictions (cap=4)
-                    var host = "localhost" if (
-                        i % 5 != 0
-                    ) else "sub.example.com"
-                    var cli = connector.connect_addr(io, addr, host)
-                    var cr, cw = cli^.into_split()
-                    cw.write_all(io, Bytes.from_static("life").as_span())
-                    var rbuf = Array[UInt8, 8](fill=UInt8(0))
-                    read_exact(cr, io, Span(rbuf)[0:4])
-                    assert_equal(
-                        String(unsafe_from_utf8=Span(rbuf)[0:4]), "life"
-                    )
-                    if i % 2 == 0:
-                        var re = cr^.reunite(cw^)
-                        re^.close(io)
-                    else:
-                        cr^.close(io)
-                        cw^.close(io)
-
-                    # Poisoned stream + abort() every cycle
-                    _run_poison_abort_cycle(io, backend, s_ctrl_ptr[], c_guard)
-
-        if spy_ptr[].active:
-            delta_ptr[] = spy_ptr[].live_delta()
-        return True
-
-    assert_true(perno_run(_entry))
+    var app = _LifecycleBatchApp(
+        warmup_cycles,
+        total_cycles,
+        acceptor^,
+        connector.copy(),
+        pair_a.copy(),
+        pair_b.copy(),
+        backend.copy(),
+        s_ctrl_ptr,
+        c_guard^,
+        spy_ptr,
+        delta_ptr,
+    )
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = delta_ptr
     _ = spy_ptr
     _ = s_ctrl_ptr
     _ = s_ctrl^
-    _ = c_guard^
     connector.clear_cache()
     return measured_delta
 
@@ -357,13 +429,19 @@ struct _TsanServerArgs:
         self.accepted = Atomic[UInt64](UInt64(0))
 
 
-def _tsan_server_worker(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
-    var ctx = arg.unsafe_bitcast[_TsanServerArgs]()
-    try:
+struct _TsanServerApp(RuntimeApp):
+    comptime Result = Bool
+    var ctx: MutPointer[_TsanServerArgs, MutUntrackedOrigin]
 
-        def _entry(mut io: FiberIo[DefaultProactor]) raises {var ctx} -> Bool:
+    def __init__(
+        out self, ctx: MutPointer[_TsanServerArgs, MutUntrackedOrigin]
+    ):
+        self.ctx = ctx
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var ctx = self.ctx
+
+        def _entry(mut io: FiberIo[P]) raises {var ctx} -> Bool:
             var listener = TlsListener.bind(
                 io, SockAddr.loopback(0), ctx[].acceptor.copy()
             )
@@ -388,7 +466,16 @@ def _tsan_server_worker(
                         pass
             return True
 
-        _ = perno_run(_entry)
+        return rt.run_fiber(_entry)
+
+
+def _tsan_server_worker(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var ctx = arg.unsafe_bitcast[_TsanServerArgs]()
+    try:
+        var app = _TsanServerApp(ctx)
+        _ = with_default_runtime(app, RuntimeConfig(num_p_shards=1))
     except:
         pass
     return arg
@@ -409,13 +496,19 @@ struct _TsanClientArgs:
         self.ok_count = Atomic[UInt64](UInt64(0))
 
 
-def _tsan_client_worker(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
-    var ctx = arg.unsafe_bitcast[_TsanClientArgs]()
-    try:
+struct _TsanClientApp(RuntimeApp):
+    comptime Result = Bool
+    var ctx: MutPointer[_TsanClientArgs, MutUntrackedOrigin]
 
-        def _entry(mut io: FiberIo[DefaultProactor]) raises {var ctx} -> Bool:
+    def __init__(
+        out self, ctx: MutPointer[_TsanClientArgs, MutUntrackedOrigin]
+    ):
+        self.ctx = ctx
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var ctx = self.ctx
+
+        def _entry(mut io: FiberIo[P]) raises {var ctx} -> Bool:
             var addr = SockAddr.loopback(ctx[].port)
             for _ in range(ctx[].iters):
                 var st = ctx[].connector.connect_addr(io, addr, "localhost")
@@ -429,7 +522,16 @@ def _tsan_client_worker(
                         )
             return True
 
-        _ = perno_run(_entry)
+        return rt.run_fiber(_entry)
+
+
+def _tsan_client_worker(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var ctx = arg.unsafe_bitcast[_TsanClientArgs]()
+    try:
+        var app = _TsanClientApp(ctx)
+        _ = with_default_runtime(app, RuntimeConfig(num_p_shards=1))
     except:
         pass
     return arg
@@ -482,6 +584,38 @@ def _tsan_reload_worker(
         i += 1
         sleep(0.002)
     return arg
+
+
+struct _TsanWakeApp(RuntimeApp):
+    comptime Result = Bool
+    var bound_port: Int32
+    var connector: TlsConnector
+
+    def __init__(
+        out self,
+        bound_port: Int32,
+        var connector: TlsConnector,
+    ):
+        self.bound_port = bound_port
+        self.connector = connector^
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var bound_port = self.bound_port
+        var connector = self.connector.copy()
+
+        def _wake(
+            mut io: FiberIo[P],
+        ) raises {imm bound_port, imm connector} -> Bool:
+            var st = connector.connect_addr(
+                io, SockAddr.loopback(UInt16(bound_port)), "localhost"
+            )
+            with st^.closing(io) as s:
+                s.write_all(io, Bytes.from_static("bye!").as_span())
+                var b = Array[UInt8, 8](fill=UInt8(0))
+                read_exact(s[], io, Span(b)[0:4])
+            return True
+
+        return rt.run_fiber(_wake)
 
 
 def test_multithread_tsan_acceptor_reload_and_shared_connector() raises:
@@ -572,20 +706,11 @@ def test_multithread_tsan_acceptor_reload_and_shared_connector() raises:
     srv_args.stop_flag.store[ordering=.release](UInt8(1))
     # Wake server accept() with one final connection
     try:
-
-        def _wake(
-            mut io: FiberIo[DefaultProactor],
-        ) raises {imm bound_port, imm connector} -> Bool:
-            var st = connector.connect_addr(
-                io, SockAddr.loopback(UInt16(bound_port)), "localhost"
-            )
-            with st^.closing(io) as s:
-                s.write_all(io, Bytes.from_static("bye!").as_span())
-                var b = Array[UInt8, 8](fill=UInt8(0))
-                read_exact(s[], io, Span(b)[0:4])
-            return True
-
-        _ = perno_run(_wake)
+        var wake_app = _TsanWakeApp(
+            bound_port,
+            connector.copy(),
+        )
+        _ = with_default_runtime(wake_app, RuntimeConfig(num_p_shards=1))
     except:
         pass
     assert_equal(srv_thr.join(), Int32(0))
