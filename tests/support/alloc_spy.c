@@ -302,7 +302,7 @@ static int spy_posix_memalign(void **memptr, size_t alignment, size_t size) {
         t_in_hook = 1;
         spy_record_alloc("posix_memalign", size);
         int res = posix_memalign(memptr, alignment, size);
-        if (res == 0 && memptr != NULL && *memptr != NULL) {
+        if (res == 0 && (uintptr_t)memptr != 0 && *memptr != NULL) {
             spy_live_inc();
         }
         t_in_hook = 0;
@@ -749,7 +749,7 @@ int posix_memalign(void **memptr, size_t alignment, size_t size) {
         t_in_hook = 1;
         spy_record_alloc("posix_memalign", size);
         int res = fn(memptr, alignment, size);
-        if (res == 0 && memptr != NULL && *memptr != NULL) {
+        if (res == 0 && (uintptr_t)memptr != 0 && *memptr != NULL) {
             spy_live_inc();
         }
         t_in_hook = 0;
