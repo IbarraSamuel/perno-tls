@@ -206,7 +206,7 @@ def _ex_init_lock_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
         _mlir_value=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_ex_init_lock"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_type,
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -221,7 +221,7 @@ def _ssl_ctx_ex_idx_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
         _mlir_value=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_ssl_ctx_ex_idx"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_type,
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -236,7 +236,7 @@ def _ssl_ex_idx_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
         _mlir_value=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_ssl_ex_idx"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_type,
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()

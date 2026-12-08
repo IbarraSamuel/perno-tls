@@ -107,7 +107,7 @@ def _cb_ssl_get_ssl_ctx_slot() -> (
         _mlir_value=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_cb_ssl_get_ssl_ctx"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_type,
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -123,7 +123,7 @@ def _cb_ssl_ctx_get_ex_data_slot() -> (
         _mlir_value=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_cb_ssl_ctx_get_ex_data"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_type,
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -139,7 +139,7 @@ def _cb_ssl_get_ex_data_slot() -> (
         _mlir_value=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_cb_ssl_get_ex_data"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_type,
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()

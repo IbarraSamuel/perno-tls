@@ -51,7 +51,7 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120718"
+mojo = "==1.3.0.dev2026120805"
 perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "<commit-sha>" }
 # Or for a local checkout:
 # perno-tls = { path = "/path/to/perno-tls" }
@@ -182,7 +182,7 @@ def main():
 
 ## Build & Verification
 
-Requires Mojo `==1.3.0.dev2026120718` managed via `pixi` (pulling `openssl >=3.0,<4` and `ca-certificates` from `conda-forge`):
+Requires Mojo `==1.3.0.dev2026120805` managed via `pixi` (pulling `openssl >=3.0,<4` and `ca-certificates` from `conda-forge`):
 
 ```bash
 # Run full unit, DST, OpenSSL interop, alloc_spy == 0, compile-fail, cross-compile, docs, prelude & .mojoc suite
