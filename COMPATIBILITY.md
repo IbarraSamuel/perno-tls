@@ -2,7 +2,7 @@
 
 This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility matrix, Mojo nightly `.mojoc` packaging rules, TLS 1.2/1.3 security defaults, three-tier API stability contract, v0.1 vs. v0.2 scope boundaries, and downstream consumption workflows.
 
-`perno-tls` is a **performance-first, Sans-I/O + Layer-1 `FiberIo` TLS 1.2/1.3 package** built on OpenSSL 3.x and [`perno`](https://github.com/IbarraSamuel/perno) (`cf8e1d966176d76c6844bcc971b56d2f29f7059b`), designed as the TLS bridge between `perno` and `perno-http`.
+`perno-tls` is a **performance-first, Sans-I/O + Layer-1 `FiberIo` TLS 1.2/1.3 package** built on OpenSSL 3.x and [`perno`](https://github.com/IbarraSamuel/perno) (`29bcc7cbb6429df5a88731b82ffdefc156686547`), designed as the TLS bridge between `perno` and `perno-http`.
 
 ---
 
@@ -18,12 +18,12 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 
 ### Mojo Nightly ABI & `.mojoc` Exact-Pin Policy
 
-- **Minimum Mojo version**: `mojo >= 1.3.0.dev0` (baseline tested snapshot: `1.3.0.dev2026120405`, tracked centrally in [`perno_tls/_compat/__init__.mojo`](perno_tls/_compat/__init__.mojo)).
-- **Pinned `perno` runtime**: `https://github.com/IbarraSamuel/perno` at commit `cf8e1d966176d76c6844bcc971b56d2f29f7059b`.
+- **Pinned Mojo version**: `mojo ==1.3.0.dev2026120718` (exact nightly pin; tracked centrally via `TESTED_MOJO_MIN_VERSION` and `TESTED_MOJO_SNAPSHOT` in [`perno_tls/_compat/__init__.mojo`](perno_tls/_compat/__init__.mojo)).
+- **Pinned `perno` runtime**: `https://github.com/IbarraSamuel/perno` at commit `29bcc7cbb6429df5a88731b82ffdefc156686547`.
 - **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive preserves non-elaborated IR and **requires an exact `mojo-compiler` version match** between build and consumption.
   - Downstream Pixi projects consuming `perno-tls` via `pixi-build-mojo` automatically build `perno_tls.mojoc` and `perno.mojoc` against the exact `mojo-compiler` resolved in their environment.
   - [`conda.recipe/recipe.yaml`](conda.recipe/recipe.yaml) pins `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
-- **Nightly isolation (`perno_tls._compat`)**: Volatile Mojo nightly internals (`downcast`, `rebind_var`, `forget_deinit`, `OptimizationLevel`, `SanitizeAddress`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`) live exclusively in `perno_tls._compat`.
+- **Nightly isolation (`perno_tls._compat`)**: Volatile Mojo nightly internals (`downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`) live exclusively in `perno_tls._compat`.
 
 ### OpenSSL 3.x Dynamic Loading & Runtime Dependencies
 
@@ -65,7 +65,7 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 | **Tier 1** | `perno_tls` | Curated application prelude (**43** exported symbols, strictly `<= 45` enforced by `pixi run test-prelude`): `PERNO_TLS_VERSION`, `TlsAcceptor`, `TlsConnector`, `TlsListener`, `TlsIncoming`, `TlsListenerHandle`, `ClosingTlsListener`, `TlsStream`, `TlsStreamHandle`, `ClosingTlsStream`, `TlsReadHalf`, `TlsWriteHalf`, `ClosingTlsReadHalf`, `ClosingTlsWriteHalf`, `SplittableStream`, `MaybeTlsStream`, `MaybeTlsStreamHandle`, `ClosingMaybeTlsStream`, `MaybeTlsReadHalf`, `MaybeTlsWriteHalf`, `ClosingMaybeTlsReadHalf`, `ClosingMaybeTlsWriteHalf`, `TlsConnectionInfo`, `CertKeyPair`, `RootCertStore`, `OcspResponse`, `SniEntry`, `CertResolver`, `StaticCertResolver`, `TlsConfig`, `TlsServerConfig`, `TlsClientConfig`, `TlsVersion`, `TlsProtocolPreset`, `ClientAuthMode`, `TlsVerifyMode`, `SessionCacheConfig`, `SessionCacheMode`, `KeylogCallbackFn`, `TicketKey`, `TlsError`, `TlsErrorCode`, `TlsErrorContext`. | Breaking changes require deprecation notes and migration guidance; core signatures stabilize first for `1.0`. |
 | **Tier 2** | `perno_tls.spi` | Sans-I/O & systems interface: `TlsSession`, `BioPair`, `TlsIoStep`, `TlsClockHook`, `TlsConnectionInfo`, `TlsBackend`, `OpenSsl3Backend`, `OpenSslLib`, opaque handle aliases (`SslCtxHandle`, `SslHandle`, `BioHandle`, `X509Handle`, `EvpPkeyHandle`, `SslSessionHandle`, `X509VerifyParamHandle`, `X509StoreHandle`), `SessionCache`, `SessionCacheState`, `TicketKey`, `TicketKeyRing`, `TicketKeySnapshot`, `SniTableSnapshot`, `AcceptorSnapshotGuard`, `ServerSnapshotController`, `ClientSslCtxOwner`, `ClientSslCtxGuard`, `ClientSslExData`, `SslCtxExData`, `TlsLastError`, `TlsReadHalfHandle`, `TlsWriteHalfHandle`, `MaybeTlsReadHalfHandle`, `MaybeTlsWriteHalfHandle`, and helpers (`configure_peer_verification`, `normalize_hostname_or_ip`, `drain_openssl_error_queue`, `format_openssl_error_string`, `map_x509_verify_error`, `format_alpn_csv`, `make_session_cache_key`). | ABI-locked within a minor release (`0.x`); may evolve across minor releases to track OpenSSL/Perno advances. |
 | **Tier 3** | `perno_tls.experimental` | Evolving diagnostics & previews: `OpenSslVersionInfo`, `probe_openssl_version_info`, `TlsRuntimeStats`. | May change between minor releases while graduating to Tier 1 or Tier 2. |
-| **Internal** | `perno_tls._compat` | Mojo nightly compatibility shims (`downcast`, `rebind_var`, `forget_deinit`, `OptimizationLevel`, `SanitizeAddress`, `PERNO_TLS_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`). | Private to `perno-tls`; not part of the public compatibility contract. |
+| **Internal** | `perno_tls._compat` | Mojo nightly compatibility shims (`downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, `PERNO_TLS_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`). | Private to `perno-tls`; not part of the public compatibility contract. |
 
 > **Tier-1 Isolation Gate (`pixi run test-prelude`):** CI strictly verifies that `perno_tls/__init__.mojo` exports `<= 45` symbols (currently **43**) and does not leak Tier-2 SPI types (`TlsSession`, `TlsBackend`, `OpenSsl3Backend`, `BioPair`, `OpenSslLib`, `SessionCache`, `SniTableSnapshot`, `TicketKeyRing`, `TlsClockHook`).
 
@@ -105,7 +105,7 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = ">=1.3.0.dev0"
+mojo = "==1.3.0.dev2026120718"
 perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "<commit-sha>" }
 # Or for a local checkout:
 # perno-tls = { path = "/path/to/perno-tls" }
@@ -133,11 +133,11 @@ When using `uv` with Modular's nightly wheel index, ensure OpenSSL 3.x shared li
 
 ### C. Two-Step Local Conda Package Build (`rattler-build`)
 
-Because `perno` is pinned directly from GitHub (`cf8e1d966176d76c6844bcc971b56d2f29f7059b`), build `perno` into `./dist-conda` first, then build `perno-tls` against `./dist-conda`:
+Because `perno` is pinned directly from GitHub (`29bcc7cbb6429df5a88731b82ffdefc156686547`), build `perno` into `./dist-conda` first, then build `perno-tls` against `./dist-conda`:
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout cf8e1d966176d76c6844bcc971b56d2f29f7059b
+git -C /tmp/_perno checkout 29bcc7cbb6429df5a88731b82ffdefc156686547
 
 pixi exec rattler-build build \
   --recipe /tmp/_perno/conda.recipe/recipe.yaml \

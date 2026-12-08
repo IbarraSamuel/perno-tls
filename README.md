@@ -51,7 +51,7 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = ">=1.3.0.dev0"
+mojo = "==1.3.0.dev2026120718"
 perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "<commit-sha>" }
 # Or for a local checkout:
 # perno-tls = { path = "/path/to/perno-tls" }
@@ -182,7 +182,7 @@ def main():
 
 ## Build & Verification
 
-Requires Mojo `>= 1.3.0.dev0` managed via `pixi` (pulling `openssl >=3.0,<4` and `ca-certificates` from `conda-forge`):
+Requires Mojo `==1.3.0.dev2026120718` managed via `pixi` (pulling `openssl >=3.0,<4` and `ca-certificates` from `conda-forge`):
 
 ```bash
 # Run full unit, DST, OpenSSL interop, alloc_spy == 0, compile-fail, cross-compile, docs, prelude & .mojoc suite
@@ -208,32 +208,32 @@ pixi run format               # Format perno_tls, tests, examples & bench with m
 
 ## Comparative Benchmarks (`-O3`, `alloc_spy == 0`)
 
-Measured on **macOS `osx-arm64`** (loopback TCP, **TLS 1.3 `TLS_AES_256_GCM_SHA384`**, **OpenSSL `3.6.5`**, **Mojo `1.3.0.dev2026120405`**) comparing [`bench/bench_tls.mojo`](bench/bench_tls.mojo) (`perno-tls` and plain `perno` `TcpStream` at `-O3`) against [`bench/bench_openssl_c.c`](bench/bench_openssl_c.c) (OpenSSL C at `-O3`).
+Measured on **macOS `osx-arm64`** (loopback TCP, **TLS 1.3 `TLS_AES_256_GCM_SHA384`**, **OpenSSL `3.6.5`**, **Mojo `1.3.0.dev2026120718`**) comparing [`bench/bench_tls.mojo`](bench/bench_tls.mojo) (`perno-tls` and plain `perno` `TcpStream` at `-O3`) against [`bench/bench_openssl_c.c`](bench/bench_openssl_c.c) (OpenSSL C at `-O3`).
 
 ### 1. Bulk Streaming Throughput (16 MiB)
 
 | Workload / Chunk Size | Plain `TcpStream` | `perno-tls` (`-O3`) | OpenSSL C (`-O3`) | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| **16 KiB chunks** | `2374.94 MiB/s` | **`1630.49 MiB/s`** | `1460.92 MiB/s` | **`+11.6%`** over OpenSSL C (`BIO_nread0`/`BIO_nwrite0`) |
-| **64 KiB chunks** | `3325.71 MiB/s` | **`1628.00 MiB/s`** | `1652.38 MiB/s` | Within `1.5%` of OpenSSL C |
-| **`BufChain` 4 × 4 KiB** | — | **`1342.28 MiB/s`** | — | Stack `iovec` coalescing into `wbio` |
-| **`BufChain` 4 × 16 KiB** | — | **`1726.00 MiB/s`** | — | Beats single-slice 64 KiB (`+4.5%` vs. OpenSSL C 64 KiB) |
+| **16 KiB chunks** | `2433.46 MiB/s` | **`1567.09 MiB/s`** | `1420.96 MiB/s` | **`+10.3%`** over OpenSSL C (`BIO_nread0`/`BIO_nwrite0`) |
+| **64 KiB chunks** | `3491.16 MiB/s` | **`1573.72 MiB/s`** | `2052.20 MiB/s` | Zero-alloc `BioPair` ring I/O |
+| **`BufChain` 4 × 4 KiB** | — | **`1334.56 MiB/s`** | — | Stack `iovec` coalescing into `wbio` |
+| **`BufChain` 4 × 16 KiB** | — | **`1698.51 MiB/s`** | — | `+7.9%` over single-slice 64 KiB |
 
 ### 2. Small-Payload Ping-Pong Latency (`n = 1000`)
 
 | Payload Size | Plain `TcpStream` (`p50` / `p99`) | `perno-tls` (`p50` / `p99`) | OpenSSL C (`-O3`, `p50` / `p99`) |
 | :--- | :---: | :---: | :---: |
-| **64 B** *(HTTP/2 frames / RPC)* | `21.0 µs` / `90.0 µs` | **`22.0 µs` / `42.0 µs`** | `25.0 µs` / `33.0 µs` |
-| **1024 B** | `20.0 µs` / `34.0 µs` | **`26.0 µs` / `42.0 µs`** | `25.0 µs` / `35.0 µs` |
+| **64 B** *(HTTP/2 frames / RPC)* | `22.0 µs` / `69.0 µs` | **`24.0 µs` / `42.0 µs`** | `24.0 µs` / `34.0 µs` |
+| **1024 B** | `19.0 µs` / `32.0 µs` | **`26.0 µs` / `43.0 µs`** | `25.0 µs` / `34.0 µs` |
 
 ### 3. Handshake Latency (`n = 200`, Full TLS 1.3 vs. Resumed Ticket)
 
 | Handshake Mode | `perno-tls` (`p50` / `p99`) | OpenSSL C (`-O3`, `p50` / `p99`) |
 | :--- | :---: | :---: |
-| **Full TLS 1.3** *(handshake-only)* | **`608.0 µs` / `659.0 µs`** | `605.0 µs` / `641.0 µs` *(C `BIO_pair`: `581.0 µs` / `637.0 µs`)* |
-| **Full TLS 1.3** *(TCP + handshake)* | **`654.0 µs` / `713.0 µs`** | `636.0 µs` / `680.0 µs` |
-| **Resumed Session Ticket** *(handshake-only)* | **`378.0 µs` / `403.0 µs`** | `372.0 µs` / `390.0 µs` *(C `BIO_pair`: `347.0 µs` / `361.0 µs`)* |
-| **Resumed Session Ticket** *(TCP + handshake)* | **`436.0 µs` / `464.0 µs`** | `401.0 µs` / `424.0 µs` |
+| **Full TLS 1.3** *(handshake-only)* | **`597.0 µs` / `693.0 µs`** | `601.0 µs` / `765.0 µs` |
+| **Full TLS 1.3** *(TCP + handshake)* | **`644.0 µs` / `762.0 µs`** | `631.0 µs` / `807.0 µs` |
+| **Resumed Session Ticket** *(handshake-only)* | **`378.0 µs` / `453.0 µs`** | `370.0 µs` / `400.0 µs` |
+| **Resumed Session Ticket** *(TCP + handshake)* | **`436.0 µs` / `544.0 µs`** | `402.0 µs` / `435.0 µs` |
 
 ```bash
 # Reproduce Mojo benchmarks (`plain TcpStream` + `perno-tls`)

@@ -1,8 +1,8 @@
 # `perno-tls` — Living Design & Architecture Specification (`DESIGN.md`)
 
 > **Repository**: `/Users/samuel/coding/mojo/perno-tls` (`https://github.com/IbarraSamuel/perno-tls`)  
-> **Mojo Baseline**: `Mojo 1.3.0.dev2026120405 (06742f62)` (`>= 1.3.0.dev0`)  
-> **Pinned Runtime**: [`perno`](https://github.com/IbarraSamuel/perno) (`cf8e1d966176d76c6844bcc971b56d2f29f7059b`, Apache-2.0)  
+> **Mojo Baseline**: `Mojo 1.3.0.dev2026120718 (25bd6a76)` (`==1.3.0.dev2026120718`)  
+> **Pinned Runtime**: [`perno`](https://github.com/IbarraSamuel/perno) (`29bcc7cbb6429df5a88731b82ffdefc156686547`, Apache-2.0)  
 > **TLS Backend**: OpenSSL 3.x (`openssl >=3.0,<4` + `ca-certificates`)  
 > **Stability & Packaging Contract**: Three-tier API (`perno_tls`, `perno_tls.spi`, `perno_tls.experimental`, internal `perno_tls._compat`) — see [`COMPATIBILITY.md`](COMPATIBILITY.md)
 
@@ -31,7 +31,7 @@
 1. **Tier 1 (`perno_tls`)** — Curated application prelude (`43` symbols, strictly `<= 45` enforced by `pixi run test-prelude`): `TlsAcceptor`, `TlsConnector`, `TlsListener`, `TlsIncoming`, `TlsListenerHandle`, `ClosingTlsListener`, `TlsStream`, `TlsStreamHandle`, `ClosingTlsStream`, `TlsReadHalf`, `TlsWriteHalf`, `ClosingTlsReadHalf`, `ClosingTlsWriteHalf`, `SplittableStream`, `MaybeTlsStream`, `MaybeTlsStreamHandle`, `ClosingMaybeTlsStream`, `MaybeTlsReadHalf`, `MaybeTlsWriteHalf`, `ClosingMaybeTlsReadHalf`, `ClosingMaybeTlsWriteHalf`, `TlsConnectionInfo`, `CertKeyPair`, `RootCertStore`, `OcspResponse`, `SniEntry`, `CertResolver`, `StaticCertResolver`, `TlsConfig`, `TlsServerConfig`, `TlsClientConfig`, `TlsVersion`, `TlsProtocolPreset`, `ClientAuthMode`, `TlsVerifyMode`, `SessionCacheConfig`, `SessionCacheMode`, `KeylogCallbackFn`, `TicketKey`, `TlsError`, `TlsErrorCode`, `TlsErrorContext`, and `PERNO_TLS_VERSION`. Does **not** leak Tier-2 SPI types (`TlsSession`, `TlsBackend`, `OpenSsl3Backend`, `BioPair`, `OpenSslLib`, `SessionCache`, `SniTableSnapshot`, `TicketKeyRing`, `TlsClockHook`).
 2. **Tier 2 (`perno_tls.spi`)** — Sans-I/O & systems interface exposing `TlsSession`, `BioPair`, `TlsIoStep`, `TlsClockHook`, `TlsBackend`, `OpenSsl3Backend`, `OpenSslLib`, `SessionCache`, `SessionCacheState`, `TicketKeyRing`, `TicketKeySnapshot`, `SniTableSnapshot`, `AcceptorSnapshotGuard`, `ServerSnapshotController`, `ClientSslCtxOwner`, `ClientSslCtxGuard`, `ClientSslExData`, `SslCtxExData`, `TlsLastError`, and `*HalfHandle` views.
 3. **Tier 3 (`perno_tls.experimental`)** — Evolving diagnostics: `OpenSslVersionInfo`, `probe_openssl_version_info()`, and `TlsRuntimeStats` (zero-global opt-in counters).
-4. **Internal (`perno_tls._compat`)** — Isolated Mojo nightly compatibility shims (`downcast`, `rebind_var`, `forget_deinit`, `OptimizationLevel`, `SanitizeAddress`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`).
+4. **Internal (`perno_tls._compat`)** — Isolated Mojo nightly compatibility shims (`downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`).
 
 ---
 

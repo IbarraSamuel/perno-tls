@@ -24,19 +24,19 @@ path = "perno_tls"
 extra-args = ["--Werror"]
 
 [package.host-dependencies]
-mojo-compiler = ">=1.3.0.dev0"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "cf8e1d966176d76c6844bcc971b56d2f29f7059b" }
+mojo-compiler = "==1.3.0.dev2026120718"
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "29bcc7cbb6429df5a88731b82ffdefc156686547" }
 
 [package.run-dependencies]
 openssl = ">=3.0,<4"
 ca-certificates = "*"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "cf8e1d966176d76c6844bcc971b56d2f29f7059b" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "29bcc7cbb6429df5a88731b82ffdefc156686547" }
 
 [dependencies]
-mojo = ">=1.3.0.dev0"
+mojo = "==1.3.0.dev2026120718"
 openssl = ">=3.0,<4"
 ca-certificates = "*"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "cf8e1d966176d76c6844bcc971b56d2f29f7059b" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "29bcc7cbb6429df5a88731b82ffdefc156686547" }
 
 [tasks]
 format = "sh -c 'set -e; dirs=\"\"; for d in perno_tls tests examples bench; do if [ -d \"$d\" ]; then dirs=\"$dirs $d\"; fi; done; mojo format $dirs'"
@@ -189,7 +189,7 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = ">=1.3.0.dev0"
+mojo = "==1.3.0.dev2026120718"
 perno-tls = { path = "$REPO_DIR" }
 EOF
 
