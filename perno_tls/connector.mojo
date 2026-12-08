@@ -1,0 +1,249 @@
+"""`Send + Copyable` client `TlsConnector` with bounded LRU+TTL `SessionCache`."""
+
+from std.atomic import Atomic
+from std.memory import (
+    Layout,
+    MutPointer,
+    Pointer,
+    ThinAllocation,
+    alloc,
+    dealloc,
+)
+
+from perno.core.duration import Duration
+from perno.core.error import IoError
+from perno.core.stop import StopToken
+from perno.core.traits import Send, Sync
+from perno.io.stream import AsyncRead, AsyncWrite
+from perno.io.tcp import SockAddr, TcpStream
+from perno.io.traits import Io
+from perno_tls.backend.openssl3 import OpenSsl3Backend
+from perno_tls.config import SessionCacheMode, TlsClientConfig
+from perno_tls.context import ClientSslCtxOwner
+from perno_tls.error import TlsError
+from perno_tls.session import (
+    ClientSslCtxGuard,
+    TlsSession,
+    _tls_wall_now_secs,
+)
+from perno_tls.session_cache import (
+    SessionCache,
+    format_alpn_csv,
+    make_session_cache_key,
+)
+from perno_tls.stream import TlsStream, _abort_underlying_stream
+
+
+struct _ConnectorBox(Deinitable, not Movable):
+    var refs: Atomic[UInt64]
+    var backend: OpenSsl3Backend
+    var config: TlsClientConfig
+    var session_cache: Optional[SessionCache]
+    var ctx_guard: ClientSslCtxGuard
+    var alpn_csv: String
+
+    def __init__(
+        out self,
+        var backend: OpenSsl3Backend,
+        var config: TlsClientConfig,
+        var session_cache: Optional[SessionCache],
+        var ctx_guard: ClientSslCtxGuard,
+        var alpn_csv: String,
+    ):
+        self.refs = Atomic[UInt64](UInt64(1))
+        self.backend = backend^
+        self.config = config^
+        self.session_cache = session_cache^
+        self.ctx_guard = ctx_guard^
+        self.alpn_csv = alpn_csv^
+
+
+def _alloc_connector_box(
+    var backend: OpenSsl3Backend,
+    var config: TlsClientConfig,
+    var session_cache: Optional[SessionCache],
+) raises TlsError -> MutPointer[_ConnectorBox, MutUntrackedOrigin]:
+    config.validate()
+    var owner = ClientSslCtxOwner.build(backend, config, session_cache.copy())
+    var ctx_guard = ClientSslCtxGuard(owner^)
+    var alpn_csv = format_alpn_csv(config.tls_config.alpn_protocols)
+
+    var layout = Layout[_ConnectorBox].single()
+    var mem = alloc(layout)
+    var ptr = mem^.into_thin().unsafe_leak()
+
+    def _init_one() -> Atomic[UInt64]:
+        return Atomic[UInt64](UInt64(1))
+
+    Pointer(to=ptr[].refs).unsafe_write(init_with=_init_one)
+    Pointer(to=ptr[].backend).unsafe_write(backend^)
+    Pointer(to=ptr[].config).unsafe_write(config^)
+    Pointer(to=ptr[].session_cache).unsafe_write(session_cache^)
+    Pointer(to=ptr[].ctx_guard).unsafe_write(ctx_guard^)
+    Pointer(to=ptr[].alpn_csv).unsafe_write(alpn_csv^)
+    return ptr
+
+
+@inline(.always)
+def _release_connector_box(box: MutPointer[_ConnectorBox, MutUntrackedOrigin]):
+    if box[].refs.fetch_sub[ordering=.acquire_release](UInt64(1)) == UInt64(1):
+        box.unsafe_deinit_pointee()
+        dealloc(
+            ThinAllocation[_ConnectorBox](
+                unsafe_owned_ptr=box
+            ).unsafe_with_layout(Layout[_ConnectorBox].single())
+        )
+
+
+struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
+    """Thread-safe, `Send + Copyable` TLS client connector with bounded `SessionCache`.
+
+    Supports both shared (`SessionCacheMode.SHARED`) and zero-lock per-shard
+    (`with_shard_local_cache()`) session resumption.
+    """
+
+    var _box: MutPointer[_ConnectorBox, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        var config: TlsClientConfig = TlsClientConfig(),
+        backend: Optional[OpenSsl3Backend] = None,
+    ) raises TlsError:
+        config.validate()
+        var be = backend.value().copy() if backend else OpenSsl3Backend()
+        var sc: Optional[SessionCache] = None
+        if (
+            config.session_cache.max_entries > 0
+            and config.session_cache.ttl.as_ns() > 0
+        ):
+            sc = Optional(SessionCache(be, config.session_cache))
+        self._box = _alloc_connector_box(be^, config^, sc^)
+
+    def __init__(
+        out self,
+        var backend: OpenSsl3Backend,
+        var config: TlsClientConfig,
+        var session_cache: Optional[SessionCache],
+    ) raises TlsError:
+        self._box = _alloc_connector_box(backend^, config^, session_cache^)
+
+    @inline(.always)
+    def __init__(out self, *, copy: Self):
+        _ = copy._box[].refs.fetch_add[ordering=.relaxed](UInt64(1))
+        self._box = copy._box
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        _release_connector_box(self._box)
+
+    @inline(.always)
+    def backend(self) -> OpenSsl3Backend:
+        return self._box[].backend.copy()
+
+    def with_shard_local_cache(self) raises TlsError -> Self:
+        """Clones this connector with an isolated lock-free `SessionCacheMode.SHARD_LOCAL` cache.
+        """
+        var cfg = self._box[].config.copy()
+        cfg.session_cache.mode = SessionCacheMode.SHARD_LOCAL
+        var sc: Optional[SessionCache] = None
+        if case .some(ref existing) = self._box[].session_cache:
+            sc = Optional(existing.clone_isolated())
+        elif (
+            cfg.session_cache.max_entries > 0
+            and cfg.session_cache.ttl.as_ns() > 0
+        ):
+            sc = Optional(SessionCache(self.backend(), cfg.session_cache))
+        return Self(self.backend(), cfg^, sc^)
+
+    @inline(.always)
+    def cache_len(self) -> Int:
+        if case .some(ref sc) = self._box[].session_cache:
+            return sc.len()
+        return 0
+
+    @inline(.always)
+    def clear_cache(self):
+        if case .some(ref sc) = self._box[].session_cache:
+            sc.clear()
+
+    def connect[
+        S: AsyncRead & AsyncWrite & Movable, I: Io
+    ](
+        self,
+        mut io: I,
+        var stream: S,
+        server_name: StringSpan,
+        port: UInt16 = 443,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises TlsError -> TlsStream[S]:
+        """Performs the client-side TLS handshake over `stream`.
+
+        Closes/aborts `stream` before raising on any handshake failure, timeout,
+        or `stop_token` cancellation so zero file descriptors leak.
+        """
+        ref cfg = self._box[].config
+        var wall_secs = _tls_wall_now_secs(io)
+        var now_ns = io.io_now_ns()
+
+        var cache_key = String()
+        if self._box[].session_cache:
+            var host_for_key = String(server_name)
+            if case .some(ref ov) = cfg.sni_override:
+                if ov.byte_length() > 0:
+                    host_for_key = String(server_name, "|", ov)
+            cache_key = make_session_cache_key(
+                host_for_key, port, self._box[].alpn_csv
+            )
+
+        var session: TlsSession
+        try:
+            session = TlsSession.new_client(
+                self.backend(),
+                self._box[].ctx_guard.copy(),
+                server_name,
+                verify_mode=cfg.verify_mode,
+                sni_override=cfg.sni_override,
+                disable_sni=cfg.disable_sni,
+                bio_buf_size=cfg.tls_config.bio_buf_size,
+                ignore_unexpected_eof=cfg.tls_config.ignore_unexpected_eof,
+                wait_for_peer_close_notify=cfg.tls_config.wait_for_peer_close_notify,
+                alpn_required=cfg.tls_config.alpn_required,
+                verify_time_secs=Optional(wall_secs),
+                cache_key=cache_key^,
+                now_ns=now_ns,
+            )
+        except err:
+            _abort_underlying_stream(stream^, io)
+            raise err
+
+        var tls = TlsStream[S](stream^, session^, timeout)
+        try:
+            tls.handshake_with(io, timeout, stop_token)
+            return tls^
+        except err:
+            tls^.abort(io)
+            raise err
+
+    def connect_addr[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        addr: SockAddr,
+        server_name: StringSpan,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises TlsError -> TlsStream[TcpStream]:
+        """Connects a `TcpStream` to `addr` and completes the client TLS handshake.
+        """
+        if stop_token.stop_requested():
+            raise TlsError.from_io_error(IoError.STOPPED)
+        var tcp: TcpStream
+        try:
+            tcp = TcpStream.connect(io, addr)
+        except err:
+            raise TlsError.from_io_error(err)
+        return self.connect(
+            io, tcp^, server_name, addr.port(), timeout, stop_token
+        )

@@ -1,0 +1,56 @@
+context:
+  version: "0.1.0"
+
+package:
+  name: perno-tls
+  version: ${{ version }}
+
+source:
+  # Local checkout build (`rattler-build build --recipe conda.recipe/recipe.yaml`).
+  # Downstream Pixi projects should depend on perno-tls directly via `pixi-build-mojo` git deps.
+  - path: ..
+
+build:
+  number: 0
+  script:
+    - mkdir -p ${{ PREFIX }}/lib/mojo
+    - export MODULAR_HOME=${{ PREFIX }}/share/max
+    - ${{ PREFIX }}/bin/mojo precompile --Werror -I ${{ PREFIX }}/lib/mojo perno_tls -o ${{ PREFIX }}/lib/mojo/perno_tls.mojoc
+
+requirements:
+  host:
+    - mojo-compiler >=1.3.0.dev0
+    - perno
+  run:
+    # `.mojoc` packages require an exact Mojo compiler version match
+    # (see Mojo packaging docs).
+    - ${{ pin_compatible('mojo-compiler', exact=true) }}
+    - perno
+    - openssl >=3.0,<4
+    - ca-certificates
+
+tests:
+  - script:
+      - if: unix
+        then:
+          - test -f "$PREFIX/lib/mojo/perno_tls.mojoc"
+          - test -f "$PREFIX/lib/mojo/perno.mojoc"
+          - test -f "$PREFIX/ssl/cert.pem" -o -f "$PREFIX/ssl/cacert.pem"
+          - export MODULAR_HOME=$PREFIX/share/max
+          - $PREFIX/bin/mojo run --Werror tests/test_mojoc_consumer.mojo
+          - $PREFIX/bin/mojo build --Werror -O3 tests/test_mojoc_consumer.mojo -o test_mojoc_consumer
+          - ./test_mojoc_consumer
+    files:
+      source:
+        - tests/test_mojoc_consumer.mojo
+
+about:
+  homepage: https://github.com/IbarraSamuel/perno-tls
+  repository: https://github.com/IbarraSamuel/perno-tls
+  license: Apache-2.0
+  license_file: LICENSE
+  summary: Performance-first TLS 1.2/1.3 package for Mojo built on OpenSSL 3.x and Perno.
+
+extra:
+  maintainers:
+    - IbarraSamuel
