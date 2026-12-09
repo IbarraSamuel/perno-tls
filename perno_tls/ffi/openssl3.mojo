@@ -95,6 +95,7 @@ comptime SSL_CTRL_GET_MIN_PROTO_VERSION: c_int = 130
 comptime SSL_CTRL_GET_MAX_PROTO_VERSION: c_int = 131
 
 # BIO_ctrl opcodes (bio.h)
+comptime BIO_CTRL_INFO: c_int = 3
 comptime BIO_CTRL_FLUSH: c_int = 11
 comptime BIO_C_SET_WRITE_BUF_SIZE: c_int = 136
 comptime BIO_C_SHUTDOWN_WR: c_int = 142
@@ -139,6 +140,12 @@ comptime SSL_TLSEXT_ERR_ALERT_FATAL: c_int = 2
 comptime SSL_TLSEXT_ERR_NOACK: c_int = 3
 comptime TLSEXT_NAMETYPE_host_name: c_int = 0
 comptime SSL_AD_UNRECOGNIZED_NAME: c_int = 112
+
+# X509_NAME_print_ex flags (x509.h / asn1.h)
+comptime XN_FLAG_RFC2253: c_ulong = 0x1110317
+
+# Maximum positive 32-bit C `int` length for OpenSSL `c_int` buffer APIs
+comptime OPENSSL_C_INT_MAX: Int = 2_147_483_647
 
 # Shutdown / KeyUpdate / X509 check flags / ex_data class indices
 comptime SSL_SENT_SHUTDOWN: c_int = 1
@@ -393,6 +400,8 @@ comptime FnSslWrite = def(Opaque, ImmOpaque, c_int) thin abi("C") -> c_int
 comptime FnSslGetError = def(Opaque, c_int) thin abi("C") -> c_int
 comptime FnSslGetVerifyResult = def(Opaque) thin abi("C") -> c_long
 comptime FnSslGet1PeerCertificate = def(Opaque) thin abi("C") -> OpaqueOpt
+comptime FnSslGetPeerCertChain = def(Opaque) thin abi("C") -> OpaqueOpt
+comptime FnSslGet0VerifiedChain = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnSslGetServername = def(Opaque, c_int) thin abi("C") -> CStrOpt
 comptime FnSslGet1Session = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnSslSetSession = def(Opaque, Opaque) thin abi("C") -> c_int
@@ -409,6 +418,8 @@ comptime FnBioNewBioPair = def(
     MutPointer[OpaqueOpt, MutUntrackedOrigin],
     c_size_t,
 ) thin abi("C") -> c_int
+comptime FnBioSMem = def() thin abi("C") -> OpaqueOpt
+comptime FnBioNew = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnBioNewMemBuf = def(ImmOpaque, c_int) thin abi("C") -> OpaqueOpt
 comptime FnBioFree = def(Opaque) thin abi("C") -> c_int
 comptime FnBioCtrl = def(Opaque, c_int, c_long, OpaqueOpt) thin abi(
@@ -445,13 +456,26 @@ comptime FnI2dX509 = def(
 comptime FnD2iObj = def(
     OpaqueOpt, MutPointer[ImmBytePtr, MutUntrackedOrigin], c_long
 ) thin abi("C") -> OpaqueOpt
+comptime FnD2iAutoPrivateKeyEx = def(
+    OpaqueOpt,
+    MutPointer[ImmBytePtr, MutUntrackedOrigin],
+    c_long,
+    Opaque,
+    CStrOpt,
+) thin abi("C") -> OpaqueOpt
 comptime FnX509GetName = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnX509NameOneline = def(Opaque, Optional[CharPtr], c_int) thin abi(
     "C"
 ) -> CStrOpt
+comptime FnX509NamePrintEx = def(Opaque, Opaque, c_int, c_ulong) thin abi(
+    "C"
+) -> c_int
 comptime FnPemReadBio = def(Opaque, OpaqueOpt, OpaqueOpt, OpaqueOpt) thin abi(
     "C"
 ) -> OpaqueOpt
+comptime FnPemReadBioEx = def(
+    Opaque, OpaqueOpt, OpaqueOpt, OpaqueOpt, Opaque, CStrOpt
+) thin abi("C") -> OpaqueOpt
 comptime FnEvpPkeyFree = def(Opaque) thin abi("C") -> None
 comptime FnEvpPkeyUpRef = def(Opaque) thin abi("C") -> c_int
 
@@ -528,6 +552,8 @@ struct OpenSslLib(Deinitable, Movable):
     var _ossl_lib_ctx_free: FnOsslLibCtxFree
     var _crypto_get_ex_new_index: FnCryptoGetExNewIndex
     var _bio_new_bio_pair: FnBioNewBioPair
+    var _bio_s_mem: FnBioSMem
+    var _bio_new: FnBioNew
     var _bio_new_mem_buf: FnBioNewMemBuf
     var _bio_free: FnBioFree
     var _bio_ctrl: FnBioCtrl
@@ -556,11 +582,14 @@ struct OpenSslLib(Deinitable, Movable):
     var _i2d_x509: FnI2dX509
     var _d2i_x509: FnD2iObj
     var _d2i_auto_private_key: FnD2iObj
+    var _d2i_auto_private_key_ex: FnD2iAutoPrivateKeyEx
     var _x509_get_subject_name: FnX509GetName
     var _x509_get_issuer_name: FnX509GetName
     var _x509_name_oneline: FnX509NameOneline
+    var _x509_name_print_ex: FnX509NamePrintEx
     var _pem_read_bio_x509: FnPemReadBio
     var _pem_read_bio_private_key: FnPemReadBio
+    var _pem_read_bio_private_key_ex: FnPemReadBioEx
     var _evp_pkey_free: FnEvpPkeyFree
     var _evp_pkey_up_ref: FnEvpPkeyUpRef
     var _evp_aes_256_cbc: FnEvpAes256Cbc
@@ -640,6 +669,8 @@ struct OpenSslLib(Deinitable, Movable):
     var _ssl_get_error: FnSslGetError
     var _ssl_get_verify_result: FnSslGetVerifyResult
     var _ssl_get1_peer_certificate: FnSslGet1PeerCertificate
+    var _ssl_get_peer_cert_chain: FnSslGetPeerCertChain
+    var _ssl_get0_verified_chain: FnSslGet0VerifiedChain
     var _ssl_get_servername: FnSslGetServername
     var _ssl_session_reused: FnSslUnaryInt
     var _ssl_get1_session: FnSslGet1Session
@@ -688,6 +719,8 @@ struct OpenSslLib(Deinitable, Movable):
         self._bio_new_bio_pair = _resolve_sym[FnBioNewBioPair](
             crypto_dl, "BIO_new_bio_pair"
         )
+        self._bio_s_mem = _resolve_sym[FnBioSMem](crypto_dl, "BIO_s_mem")
+        self._bio_new = _resolve_sym[FnBioNew](crypto_dl, "BIO_new")
         self._bio_new_mem_buf = _resolve_sym[FnBioNewMemBuf](
             crypto_dl, "BIO_new_mem_buf"
         )
@@ -752,6 +785,9 @@ struct OpenSslLib(Deinitable, Movable):
         self._d2i_auto_private_key = _resolve_sym[FnD2iObj](
             crypto_dl, "d2i_AutoPrivateKey"
         )
+        self._d2i_auto_private_key_ex = _resolve_sym[FnD2iAutoPrivateKeyEx](
+            crypto_dl, "d2i_AutoPrivateKey_ex"
+        )
         self._x509_get_subject_name = _resolve_sym[FnX509GetName](
             crypto_dl, "X509_get_subject_name"
         )
@@ -761,11 +797,17 @@ struct OpenSslLib(Deinitable, Movable):
         self._x509_name_oneline = _resolve_sym[FnX509NameOneline](
             crypto_dl, "X509_NAME_oneline"
         )
+        self._x509_name_print_ex = _resolve_sym[FnX509NamePrintEx](
+            crypto_dl, "X509_NAME_print_ex"
+        )
         self._pem_read_bio_x509 = _resolve_sym[FnPemReadBio](
             crypto_dl, "PEM_read_bio_X509"
         )
         self._pem_read_bio_private_key = _resolve_sym[FnPemReadBio](
             crypto_dl, "PEM_read_bio_PrivateKey"
+        )
+        self._pem_read_bio_private_key_ex = _resolve_sym[FnPemReadBioEx](
+            crypto_dl, "PEM_read_bio_PrivateKey_ex"
         )
         self._evp_pkey_free = _resolve_sym[FnEvpPkeyFree](
             crypto_dl, "EVP_PKEY_free"
@@ -975,6 +1017,12 @@ struct OpenSslLib(Deinitable, Movable):
         self._ssl_get1_peer_certificate = _resolve_sym[
             FnSslGet1PeerCertificate
         ](ssl_dl, "SSL_get1_peer_certificate")
+        self._ssl_get_peer_cert_chain = _resolve_sym[FnSslGetPeerCertChain](
+            ssl_dl, "SSL_get_peer_cert_chain"
+        )
+        self._ssl_get0_verified_chain = _resolve_sym[FnSslGet0VerifiedChain](
+            ssl_dl, "SSL_get0_verified_chain"
+        )
         self._ssl_get_servername = _resolve_sym[FnSslGetServername](
             ssl_dl, "SSL_get_servername"
         )
@@ -1132,6 +1180,18 @@ struct OpenSslLib(Deinitable, Movable):
         writebuf2: c_size_t,
     ) -> c_int:
         var r = self._bio_new_bio_pair(bio1, writebuf1, bio2, writebuf2)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def bio_s_mem(self) -> OpaqueOpt:
+        var r = self._bio_s_mem()
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def bio_new(self, method: Opaque) -> OpaqueOpt:
+        var r = self._bio_new(method)
         _pin_lib(self)
         return r
 
@@ -1349,6 +1409,19 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
+    def d2i_auto_private_key_ex(
+        self,
+        px: OpaqueOpt,
+        in_buf: MutPointer[ImmBytePtr, MutUntrackedOrigin],
+        length: c_long,
+        lctx: Opaque,
+        propq: CStrOpt,
+    ) -> OpaqueOpt:
+        var r = self._d2i_auto_private_key_ex(px, in_buf, length, lctx, propq)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
     def x509_get_subject_name(self, x: Opaque) -> OpaqueOpt:
         var r = self._x509_get_subject_name(x)
         _pin_lib(self)
@@ -1369,6 +1442,14 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
+    def x509_name_print_ex(
+        self, out_bio: Opaque, nm: Opaque, indent: c_int, flags: c_ulong
+    ) -> c_int:
+        var r = self._x509_name_print_ex(out_bio, nm, indent, flags)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
     def pem_read_bio_x509(
         self, bp: Opaque, x: OpaqueOpt, cb: OpaqueOpt, u: OpaqueOpt
     ) -> OpaqueOpt:
@@ -1381,6 +1462,20 @@ struct OpenSslLib(Deinitable, Movable):
         self, bp: Opaque, x: OpaqueOpt, cb: OpaqueOpt, u: OpaqueOpt
     ) -> OpaqueOpt:
         var r = self._pem_read_bio_private_key(bp, x, cb, u)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def pem_read_bio_private_key_ex(
+        self,
+        bp: Opaque,
+        x: OpaqueOpt,
+        cb: OpaqueOpt,
+        u: OpaqueOpt,
+        lctx: Opaque,
+        propq: CStrOpt,
+    ) -> OpaqueOpt:
+        var r = self._pem_read_bio_private_key_ex(bp, x, cb, u, lctx, propq)
         _pin_lib(self)
         return r
 
@@ -1889,6 +1984,18 @@ struct OpenSslLib(Deinitable, Movable):
     @inline(.always)
     def ssl_get1_peer_certificate(self, ssl: Opaque) -> OpaqueOpt:
         var r = self._ssl_get1_peer_certificate(ssl)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def ssl_get_peer_cert_chain(self, ssl: Opaque) -> OpaqueOpt:
+        var r = self._ssl_get_peer_cert_chain(ssl)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def ssl_get0_verified_chain(self, ssl: Opaque) -> OpaqueOpt:
+        var r = self._ssl_get0_verified_chain(ssl)
         _pin_lib(self)
         return r
 

@@ -68,6 +68,8 @@ def _alloc_acceptor_box(
     Pointer(to=ctrl[]._current).unsafe_write(init_with=_init_cur)
     Pointer(to=ctrl[]._acquiring).unsafe_write(init_with=_init_zero)
     Pointer(to=ctrl[]._reload_lock).unsafe_write(init_with=_init_lock)
+    ctrl[]._config_gen = built._config_gen
+    ctrl[]._ticket_gen = built._ticket_gen
     forget_deinit(built^)
     return ptr
 
@@ -98,7 +100,7 @@ struct TlsAcceptor(Copyable, Deinitable, Movable, Send, Sync):
         var config: TlsServerConfig,
         backend: Optional[OpenSsl3Backend] = None,
     ) raises TlsError:
-        var be = backend.value().copy() if backend else OpenSsl3Backend()
+        var be = backend.value().copy() if backend else config.cert.backend()
         self._box = _alloc_acceptor_box(be^, config^)
 
     @inline(.always)
@@ -166,7 +168,7 @@ struct TlsAcceptor(Copyable, Deinitable, Movable, Send, Sync):
             _abort_underlying_stream(stream^, io)
             raise err
 
-        var tls = TlsStream[S](stream^, session^, timeout)
+        var tls = TlsStream[S](stream^, session^)
         try:
             tls.handshake_with(io, timeout, stop_token)
             return tls^

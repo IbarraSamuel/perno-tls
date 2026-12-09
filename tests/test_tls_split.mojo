@@ -23,6 +23,7 @@ from perno_tls import (
     SplittableStream,
     TlsAcceptor,
     TlsClientConfig,
+    TlsConfig,
     TlsConnector,
     TlsError,
     TlsListener,
@@ -31,6 +32,7 @@ from perno_tls import (
     TlsServerConfig,
     TlsStream,
     TlsVerifyMode,
+    TlsVersion,
     TlsWriteHalf,
 )
 from perno_tls.backend.openssl3 import OpenSsl3Backend
@@ -617,6 +619,236 @@ def test_split_unexpected_eof_not_masked() raises:
                 assert_true(rh.last_tls_error() == TlsError.UNEXPECTED_EOF)
                 rh^.abort(io)
                 wh^.abort(io)
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+struct _LinearReadHalf(AsyncRead, not Deinitable, Movable):
+    def __init__(out self):
+        pass
+
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        _ = buf
+        return 0
+
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        pass
+
+
+struct _LinearWriteHalf(AsyncWrite, not Deinitable, Movable):
+    def __init__(out self):
+        pass
+
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        io.sleep(Duration.ms(30))
+        return 16 if len(data) > 16 else len(data)
+
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        pass
+
+
+struct _LinearSplittable(
+    AsyncRead, AsyncWrite, not Deinitable, Movable, SplittableStream
+):
+    comptime ReadHalf = _LinearReadHalf
+    comptime WriteHalf = _LinearWriteHalf
+
+    def __init__(out self):
+        pass
+
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        _ = buf
+        return 0
+
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        return len(data)
+
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def into_split(deinit self) -> Tuple[_LinearReadHalf, _LinearWriteHalf]:
+        return (_LinearReadHalf(), _LinearWriteHalf())
+
+
+def test_split_accessors_coalescing_deadline_and_conditional_deinit() raises:
+    # Compile-time conditional Deinitable check: linear halves => linear TlsReadHalf/TlsWriteHalf
+    comptime assert not conforms_to(
+        TlsReadHalf[_LinearReadHalf, _LinearWriteHalf], Deinitable
+    )
+    comptime assert not conforms_to(
+        TlsWriteHalf[_LinearReadHalf, _LinearWriteHalf], Deinitable
+    )
+    comptime assert conforms_to(
+        TlsReadHalf[_MemReadHalf, _MemWriteHalf], Deinitable
+    )
+    comptime assert conforms_to(
+        TlsWriteHalf[_MemReadHalf, _MemWriteHalf], Deinitable
+    )
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var s_chain = server_chain_pem()
+        var srv_cfg = TlsServerConfig(
+            CertKeyPair.from_pem_bytes(
+                s_chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+            ),
+            tls_config=TlsConfig(
+                preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                alpn_protocols=[String("h2")],
+            ),
+        )
+        var acceptor = TlsAcceptor(srv_cfg^)
+        var store = RootCertStore.empty()
+        _ = store.add_pem_bytes(CA_CERT_PEM.as_bytes())
+        var cli_cfg = TlsClientConfig(
+            root_store=Optional(store^),
+            tls_config=TlsConfig(
+                preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                alpn_protocols=[String("h2")],
+            ),
+        )
+        var connector = TlsConnector(cli_cfg^)
+
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        var expected = List[UInt8]()
+        var chain = BufChain()
+        for i in range(8):
+            var seg = List[UInt8](length=400, fill=UInt8(0x41 + i))
+            for b in seg:
+                expected.append(b)
+            chain.push(Bytes.copy_from(Span(seg)))
+        var big = List[UInt8](length=17_000, fill=UInt8(0x5A))
+        for b in big:
+            expected.append(b)
+        chain.push(Bytes.copy_from(Span(big)))
+        var expected_len = len(expected)
+
+        with listener^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises {imm expected_len}:
+                    var st = lptr[].accept(io2)
+                    var rh, wh = st^.into_split()
+                    with rh^.closing(io2) as r:
+                        with wh^.closing(io2) as w:
+                            assert_equal(r.selected_alpn().value(), "h2")
+                            assert_equal(w.selected_alpn().value(), "h2")
+                            assert_equal(r.server_name().value(), "localhost")
+                            assert_equal(w.server_name().value(), "localhost")
+                            assert_true(
+                                r.protocol_version()
+                                == Optional(TlsVersion.TLS_1_3)
+                            )
+                            assert_true(
+                                w.protocol_version()
+                                == Optional(TlsVersion.TLS_1_3)
+                            )
+                            assert_false(r.is_resumed())
+                            assert_false(w.is_resumed())
+                            assert_true(r.fd() >= Int32(0))
+                            assert_true(w.fd() >= Int32(0))
+                            _ = r.peer_addr(io2)
+                            _ = r.local_addr(io2)
+                            _ = w.peer_addr(io2)
+                            _ = w.local_addr(io2)
+                            var rx = List[UInt8](
+                                length=expected_len, fill=UInt8(0)
+                            )
+                            read_exact(r[], io2, Span(rx))
+                            w.write_all(io2, Span(rx))
+
+                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                var cli = connector.connect_addr(io, addr, "localhost")
+                var cr, cw = cli^.into_split()
+                with cr^.closing(io) as r:
+                    with cw^.closing(io) as w:
+                        assert_equal(r.selected_alpn().value(), "h2")
+                        assert_equal(w.selected_alpn().value(), "h2")
+                        assert_equal(r.peer_addr(io).port(), addr.port())
+                        assert_equal(w.peer_addr(io).port(), addr.port())
+                        var wrote = w.write_chain(io, chain)
+                        assert_equal(wrote, expected_len)
+                        assert_true(chain.is_empty())
+                        var got = List[UInt8](
+                            length=expected_len, fill=UInt8(0)
+                        )
+                        read_exact(r[], io, Span(got))
+                        for i in range(expected_len):
+                            assert_equal(got[i], expected[i])
+
+        # Single-deadline write_all + linear split halves teardown
+        var be = OpenSsl3Backend()
+        var s_ctrl = ServerSnapshotController(
+            be.copy(),
+            TlsServerConfig(
+                CertKeyPair.from_pem_bytes(
+                    s_chain.as_bytes(),
+                    SERVER_KEY_PEM.as_bytes(),
+                    Optional(be.copy()),
+                )
+            ),
+        )
+        var sg = s_ctrl.acquire()
+        var c_owner = ClientSslCtxOwner.build(
+            be, TlsClientConfig(verify_mode=TlsVerifyMode.INSECURE_SKIP_VERIFY)
+        )
+        var cg = ClientSslCtxGuard(c_owner^)
+        var t_now = VALID_NOT_BEFORE_SECS + 10_000
+        var srv_sess = TlsSession.new_server(
+            be, sg^, verify_time_secs=Optional(t_now)
+        )
+        var cli_sess = TlsSession.new_client(
+            be,
+            cg^,
+            "localhost",
+            verify_mode=TlsVerifyMode.INSECURE_SKIP_VERIFY,
+            verify_time_secs=Optional(t_now),
+        )
+        _handshake_sessions(cli_sess, srv_sess)
+        var lin_tls = TlsStream[_LinearSplittable](
+            _LinearSplittable(), cli_sess^
+        )
+        var lrh, lwh = lin_tls^.into_split()
+        var payload = List[UInt8](length=40_000, fill=UInt8(0x42))
+        var timed_out = False
+        try:
+            lwh.write_all(io, Span(payload), timeout=Optional(Duration.ms(50)))
+        except err:
+            timed_out = err == IoError.TIMED_OUT
+        lrh^.abort(io)
+        lwh^.abort(io)
+        assert_true(
+            timed_out,
+            "TlsWriteHalf.write_all must enforce a single overall deadline",
+        )
+        _ = srv_sess^
         return True
 
     assert_true(sim_run(_entry, strict_fds=True).into_value())

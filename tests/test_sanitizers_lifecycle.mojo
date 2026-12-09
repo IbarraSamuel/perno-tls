@@ -720,5 +720,159 @@ def test_multithread_tsan_acceptor_reload_and_shared_connector() raises:
     connector.clear_cache()
 
 
+def test_multithread_tsan_multi_server_shards_tickets() raises:
+    """TSan regression: >=2 concurrent server shards sharing one `TlsAcceptor` with `enable_tickets=True`.
+
+    Previously triggered a TSan data race in `_ticket_key_evp_cb` / `handle_ticket_key_evp_cb`
+    when multiple server threads concurrently encrypted/decrypted TLS 1.3 session tickets.
+    """
+    var backend = OpenSsl3Backend()
+    var pair_a = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var pair_b = CertKeyPair.from_pem_bytes(
+        ALT_CERT_PEM.as_bytes(),
+        ALT_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var roots = RootCertStore.empty(Optional(backend.copy()))
+    _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+
+    var srv_cfg = TlsServerConfig(
+        pair_a.copy(),
+        enable_tickets=True,
+        tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+    )
+    var acceptor = TlsAcceptor(srv_cfg^, backend=Optional(backend.copy()))
+    var connector = TlsConnector(
+        TlsClientConfig(
+            root_store=Optional(roots^),
+            session_cache=SessionCacheConfig(
+                max_entries=32,
+                ttl=Duration.secs(60),
+                mode=SessionCacheMode.SHARED,
+            ),
+            tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+        ),
+        backend=Optional(backend.copy()),
+    )
+
+    # Spawn 2 independent server shards sharing the SAME copied TlsAcceptor (and TicketKeySnapshot!)
+    var srv1 = _TsanServerArgs(acceptor.copy())
+    var srv2 = _TsanServerArgs(acceptor.copy())
+    var t_srv1 = Thread.spawn(
+        _tsan_server_worker,
+        Pointer(to=srv1)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var t_srv2 = Thread.spawn(
+        _tsan_server_worker,
+        Pointer(to=srv2)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var p1: Int32 = 0
+    var p2: Int32 = 0
+    for _ in range(200):
+        p1 = srv1.port.load[ordering=.acquire]()
+        p2 = srv2.port.load[ordering=.acquire]()
+        if p1 > 0 and p2 > 0:
+            break
+        sleep(0.01)
+    assert_true(p1 > 0 and p2 > 0)
+
+    var rel_args = _TsanReloadArgs(
+        acceptor.copy(), pair_a.copy(), pair_b.copy()
+    )
+    var rel_thr = Thread.spawn(
+        _tsan_reload_worker,
+        Pointer(to=rel_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var cli1 = _TsanClientArgs(connector.copy(), UInt16(p1), 12)
+    var cli2 = _TsanClientArgs(connector.copy(), UInt16(p2), 12)
+    var cli3 = _TsanClientArgs(connector.copy(), UInt16(p1), 12)
+    var cli4 = _TsanClientArgs(connector.copy(), UInt16(p2), 12)
+    var t_cli1 = Thread.spawn(
+        _tsan_client_worker,
+        Pointer(to=cli1)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var t_cli2 = Thread.spawn(
+        _tsan_client_worker,
+        Pointer(to=cli2)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var t_cli3 = Thread.spawn(
+        _tsan_client_worker,
+        Pointer(to=cli3)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var t_cli4 = Thread.spawn(
+        _tsan_client_worker,
+        Pointer(to=cli4)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    assert_equal(t_cli1.join(), Int32(0))
+    assert_equal(t_cli2.join(), Int32(0))
+    assert_equal(t_cli3.join(), Int32(0))
+    assert_equal(t_cli4.join(), Int32(0))
+
+    var total_ok = (
+        cli1.ok_count.load[ordering=.acquire]()
+        + cli2.ok_count.load[ordering=.acquire]()
+        + cli3.ok_count.load[ordering=.acquire]()
+        + cli4.ok_count.load[ordering=.acquire]()
+    )
+
+    rel_args.stop_flag.store[ordering=.release](UInt8(1))
+    assert_equal(rel_thr.join(), Int32(0))
+
+    srv1.stop_flag.store[ordering=.release](UInt8(1))
+    srv2.stop_flag.store[ordering=.release](UInt8(1))
+    try:
+        var w1 = _TsanWakeApp(p1, connector.copy())
+        _ = with_default_runtime(w1, RuntimeConfig(num_p_shards=1))
+    except:
+        pass
+    try:
+        var w2 = _TsanWakeApp(p2, connector.copy())
+        _ = with_default_runtime(w2, RuntimeConfig(num_p_shards=1))
+    except:
+        pass
+
+    assert_equal(t_srv1.join(), Int32(0))
+    assert_equal(t_srv2.join(), Int32(0))
+
+    assert_equal(total_ok, UInt64(48))
+    assert_true(srv1.accepted.load[ordering=.acquire]() >= UInt64(24))
+    assert_true(srv2.accepted.load[ordering=.acquire]() >= UInt64(24))
+    assert_true(rel_args.reloads.load[ordering=.acquire]() >= UInt64(1))
+    connector.clear_cache()
+    _ = cli1^
+    _ = cli2^
+    _ = cli3^
+    _ = cli4^
+    _ = rel_args^
+    _ = srv1^
+    _ = srv2^
+    _ = acceptor^
+    _ = connector^
+    _ = pair_a^
+    _ = pair_b^
+    _ = backend^
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

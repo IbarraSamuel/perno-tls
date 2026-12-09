@@ -11,7 +11,14 @@ from std.testing import (
     assert_true,
 )
 
+from perno import FiberIo, SockAddr, sim_run
+from perno.proactor import SimProactor
 from perno.sys.thread import Thread
+from perno_tls import (
+    TlsAcceptor,
+    TlsConnector,
+    TlsListener,
+)
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.certs import (
     CertKeyPair,
@@ -547,6 +554,105 @@ def test_dlclose_reload_callback_trampolines() raises:
         _ = cache^
         _ = ctrl^
         _ = backend^
+
+
+def test_acceptor_copy_shared_live_reload_strict_sni_resolver_and_ticket_key() raises:
+    # 1. Zero-arg TicketKey.generate() (Tier-1, no explicit OpenSsl3Backend)
+    var k1 = TicketKey.generate()
+    var k2 = TicketKey.generate()
+    var differ = False
+    for i in range(16):
+        if k1.name[i] != k2.name[i]:
+            differ = True
+            break
+    assert_true(
+        differ, "TicketKey.generate() must produce distinct random keys"
+    )
+
+    # 2. TlsAcceptor.copy() live shared reload + strict_sni missing-SNI rejection + StaticCertResolver
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var p = io.proactor_ptr()
+        var cur_ns = p[].wall_now_ns()
+        p[].set_wall_clock_skew_ns(
+            (VALID_NOT_BEFORE_SECS + 10_000) * Int64(1_000_000_000) - cur_ns
+        )
+
+        var default_pair = CertKeyPair.from_pem_bytes(
+            server_chain_pem().as_bytes(), SERVER_KEY_PEM.as_bytes()
+        )
+        var alt_pair = CertKeyPair.from_pem_bytes(
+            ALT_CERT_PEM.as_bytes(), ALT_KEY_PEM.as_bytes()
+        )
+        var wild_pair = CertKeyPair.from_pem_bytes(
+            wildcard_chain_pem().as_bytes(), WILDCARD_KEY_PEM.as_bytes()
+        )
+        var roots = RootCertStore.empty()
+        _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+
+        # Build initial server config via StaticCertResolver + strict_sni=True
+        var resolver = StaticCertResolver(default_pair.copy())
+        resolver.add_entry("api.perno.test", alt_pair.copy())
+        var cfg1 = TlsServerConfig.from_resolver(resolver, strict_sni=True)
+        var acc_orig = TlsAcceptor(cfg1^)
+        # Copy acceptor BEFORE reload: both copies must share live reload state
+        var acc_shard = acc_orig.copy()
+
+        var cli_cfg = TlsClientConfig(root_store=Optional(roots^))
+        var connector = TlsConnector(cli_cfg^)
+
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acc_shard.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    for _ in range(3):
+                        try:
+                            var st = lptr[].accept(io2)
+                            st^.close(io2)
+                        except:
+                            pass
+
+                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                # (a) Exact SNI from StaticCertResolver succeeds
+                var c1 = connector.connect_addr(io, addr, "api.perno.test")
+                assert_equal(c1.server_name().value(), "api.perno.test")
+                c1^.close(io)
+
+                # (b) strict_sni=True MUST reject a client with NO SNI (IP literal sends no SNI)
+                var rejected_no_sni = False
+                try:
+                    var c2 = connector.connect_addr(io, addr, "127.0.0.1")
+                    c2^.abort(io)
+                except:
+                    rejected_no_sni = True
+                assert_true(
+                    rejected_no_sni,
+                    "strict_sni=True must reject clients that omit SNI",
+                )
+
+                # (c) Hot-reload acc_orig (NOT acc_shard directly!) to add *.example.com
+                var resolver2 = StaticCertResolver(default_pair.copy())
+                resolver2.add_entry("*.example.com", wild_pair.copy())
+                acc_orig.reload(
+                    TlsServerConfig.from_resolver(resolver2, strict_sni=True)
+                )
+
+                # acc_shard (held by listener) must immediately serve *.example.com!
+                var c3 = connector.connect_addr(io, addr, "sub.example.com")
+                assert_equal(c3.server_name().value(), "sub.example.com")
+                c3^.close(io)
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
 
 
 def main() raises:

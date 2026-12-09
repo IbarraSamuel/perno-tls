@@ -3,16 +3,19 @@ from std.sys import size_of
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import (
+    Duration,
     FiberIo,
     IoError,
     SockAddr,
+    StopSource,
     TcpListener,
     TcpStream,
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
-from perno.io.stream import read_exact
+from perno.io.stream import AsyncRead, AsyncWrite, read_exact
 from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
+from perno.io.traits import Io
 from perno.proactor import SimProactor
 from perno_tls import (
     CertKeyPair,
@@ -26,6 +29,7 @@ from perno_tls import (
     TlsError,
     TlsListener,
     TlsServerConfig,
+    TlsVersion,
 )
 from tests.support.test_certs import (
     CA_CERT_PEM,
@@ -265,6 +269,160 @@ def test_maybe_tls_split_reunite_and_mismatch() raises:
                     assert_true(mismatch)
                     pw2^.abort(io)
                     tr2^.abort(io)
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+struct _MaybeLinR(AsyncRead, not Deinitable, Movable):
+    def __init__(out self):
+        pass
+
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        _ = buf
+        return 0
+
+
+struct _MaybeLinW(AsyncWrite, not Deinitable, Movable):
+    def __init__(out self):
+        pass
+
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        return len(data)
+
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+
+def test_maybe_tls_accessors_read_write_with_and_conditional_deinit() raises:
+    comptime assert not conforms_to(
+        MaybeTlsReadHalf[_MaybeLinR, _MaybeLinW], Deinitable
+    )
+    comptime assert not conforms_to(
+        MaybeTlsWriteHalf[_MaybeLinR, _MaybeLinW], Deinitable
+    )
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var acceptor = _make_acceptor()
+        var connector = _make_connector()
+
+        # 1. Plain MaybeTlsStream: accessors, read_with timeout, StopToken cancellation, EOF tracking
+        var pl = TcpListener.bind(io, SockAddr.loopback(0))
+        var paddr = pl.local_addr()
+        with pl^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _psrv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TcpListener, MutUntrackedOrigin],
+                ) raises:
+                    var sock = lptr[].accept(io2)
+                    io2.sleep(Duration.ms(100))
+                    sock^.close(io2)
+
+                grp[].spawn(io, lp, _psrv)
+                var cm = MaybeTlsStream[TcpStream].plain(
+                    TcpStream.connect(io, paddr)
+                )
+                with cm^.closing(io) as c:
+                    assert_false(c.is_tls())
+                    assert_true(c.selected_alpn() is None)
+                    assert_true(c.server_name() is None)
+                    assert_true(c.protocol_version() is None)
+                    assert_false(c.is_resumed())
+                    assert_false(c.is_read_eof())
+                    assert_true(c.fd() >= Int32(0))
+                    assert_equal(c.peer_addr(io).port(), paddr.port())
+                    _ = c.local_addr(io)
+
+                    # read_with timeout on plain variant
+                    var buf = Array[UInt8, 16](fill=UInt8(0))
+                    var got_to = False
+                    try:
+                        _ = c.read_with(
+                            io, Span(buf), timeout=Optional(Duration.ms(20))
+                        )
+                    except err:
+                        got_to = err == IoError.TIMED_OUT
+                    assert_true(got_to)
+
+                    # read_with pre-cancelled StopToken on plain variant
+                    var stop_src = StopSource()
+                    _ = stop_src.request_stop(io.worker())
+                    var got_stop = False
+                    try:
+                        _ = c.read_with(
+                            io, Span(buf), stop_token=stop_src.token()
+                        )
+                    except err:
+                        got_stop = err == IoError.STOPPED
+                    assert_true(got_stop)
+
+                    # Peer closes at 100ms -> read returns 0 -> is_read_eof() == True
+                    var n = c.read_with(
+                        io, Span(buf), timeout=Optional(Duration.ms(200))
+                    )
+                    assert_equal(n, 0)
+                    assert_true(c.is_read_eof())
+
+        # 2. TLS MaybeTlsStream & split halves: accessors & read_with timeout
+        var tl = TlsListener.bind(io, SockAddr.loopback(0), acceptor.copy())
+        var taddr = tl.local_addr()
+        with tl^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _tsrv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var ts = lptr[].accept(io2)
+                    io2.sleep(Duration.ms(80))
+                    ts^.close(io2)
+
+                grp[].spawn(io, lp, _tsrv, usable_stack_bytes=262144)
+                var ct = MaybeTlsStream[TcpStream].tls(
+                    connector.connect_addr(io, taddr, "localhost")
+                )
+                assert_equal(ct.selected_alpn().value(), "http/1.1")
+                assert_equal(ct.server_name().value(), "localhost")
+                assert_true(
+                    ct.protocol_version() == Optional(TlsVersion.TLS_1_3)
+                )
+                assert_false(ct.is_resumed())
+                assert_true(ct.fd() >= Int32(0))
+                assert_equal(ct.peer_addr(io).port(), taddr.port())
+                _ = ct.local_addr(io)
+
+                var rh, wh = ct^.into_split()
+                with rh^.closing(io) as r:
+                    with wh^.closing(io) as w:
+                        assert_equal(r.selected_alpn().value(), "http/1.1")
+                        assert_equal(w.selected_alpn().value(), "http/1.1")
+                        assert_equal(r.server_name().value(), "localhost")
+                        assert_equal(w.server_name().value(), "localhost")
+                        assert_true(r.fd() >= Int32(0))
+                        assert_true(w.fd() >= Int32(0))
+                        assert_equal(r.peer_addr(io).port(), taddr.port())
+                        assert_equal(w.peer_addr(io).port(), taddr.port())
+                        var buf = Array[UInt8, 16](fill=UInt8(0))
+                        var got_to = False
+                        try:
+                            _ = r.read_with(
+                                io, Span(buf), timeout=Optional(Duration.ms(20))
+                            )
+                        except err:
+                            got_to = err == IoError.TIMED_OUT
+                        assert_true(got_to)
         return True
 
     assert_true(sim_run(_entry, strict_fds=True).into_value())

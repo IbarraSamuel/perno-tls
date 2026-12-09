@@ -3,7 +3,7 @@
 from std.collections import Array
 from std.ffi import c_int, c_size_t
 from std.memory import Pointer
-from std.os import remove
+from std.os import getenv, mkdir, remove, rmdir, setenv, unsetenv
 from std.reflection import reflect
 from std.testing import (
     TestSuite,
@@ -568,6 +568,91 @@ def test_ip_and_hostname_verification_alpn_ocsp_mtls_and_dst_clock() raises:
     _ = exp_guard^
     _ = exp_ctrl^
     _ = cli_plain^
+
+
+def test_shared_default_backend_and_ssl_cert_dir_trust_store() raises:
+    # 1. Default backend=None calls share the process-wide OpenSsl3Backend.shared() singleton
+    var chain_pem = server_chain_pem()
+    var p1 = CertKeyPair.from_pem_bytes(
+        chain_pem.as_bytes(), SERVER_KEY_PEM.as_bytes()
+    )
+    var p2 = CertKeyPair.from_pem_bytes(
+        ALT_CERT_PEM.as_bytes(), ALT_KEY_PEM.as_bytes()
+    )
+    var r1 = RootCertStore.empty()
+    var b_shared = OpenSsl3Backend.shared()
+    var addr_p1 = Int(Pointer(to=p1.backend().lib()))
+    var addr_p2 = Int(Pointer(to=p2.backend().lib()))
+    var addr_r1 = Int(Pointer(to=r1.backend().lib()))
+    var addr_sh = Int(Pointer(to=b_shared.lib()))
+    assert_equal(addr_p1, addr_sh)
+    assert_equal(addr_p2, addr_sh)
+    assert_equal(addr_r1, addr_sh)
+
+    # Explicit isolated OpenSsl3Backend() still creates a distinct OpenSslLib instance
+    var b_iso = OpenSsl3Backend()
+    assert_true(Int(Pointer(to=b_iso.lib())) != addr_sh)
+    _ = b_iso^
+
+    # 2. SSL_CERT_DIR lazy hash-directory verification without system CA bundle fallback
+    var cert_dir = String("/tmp/perno_tls_test_ssl_cert_dir")
+    var hash_file = cert_dir + "/b55e2b87.0"
+    try:
+        remove(hash_file)
+    except:
+        pass
+    try:
+        rmdir(cert_dir)
+    except:
+        pass
+    mkdir(cert_dir)
+    var f = open(hash_file, "w")
+    f.write(CA_CERT_PEM)
+    f^.close()
+
+    var prev_cert_file = getenv("SSL_CERT_FILE", "")
+    var prev_cert_dir = getenv("SSL_CERT_DIR", "")
+    _ = unsetenv("SSL_CERT_FILE")
+    _ = setenv("SSL_CERT_DIR", cert_dir, True)
+    try:
+        var srv_ctrl = ServerSnapshotController(
+            b_shared.copy(), TlsServerConfig(p1.copy())
+        )
+        var srv_guard = srv_ctrl.acquire()
+        # root_store=None should load SSL_CERT_DIR lazily and verify our private test CA!
+        var cli_ctx = ClientSslCtxOwner.build(
+            b_shared, TlsClientConfig(verify_mode=TlsVerifyMode.FULL)
+        )
+        var r = _run_memory_handshake(
+            b_shared,
+            srv_guard.default_ssl_ctx(),
+            cli_ctx.ctx,
+            "localhost",
+            TlsVerifyMode.FULL,
+            VALID_NOT_BEFORE_SECS + 10_000,
+        )
+        assert_true(r[3], "SSL_CERT_DIR hash-indexed CA must verify test leaf")
+        assert_equal(r[0], X509_V_OK)
+        _ = cli_ctx^
+        _ = srv_guard^
+        _ = srv_ctrl^
+    finally:
+        if prev_cert_file != "":
+            _ = setenv("SSL_CERT_FILE", prev_cert_file, True)
+        else:
+            _ = unsetenv("SSL_CERT_FILE")
+        if prev_cert_dir != "":
+            _ = setenv("SSL_CERT_DIR", prev_cert_dir, True)
+        else:
+            _ = unsetenv("SSL_CERT_DIR")
+        try:
+            remove(hash_file)
+        except:
+            pass
+        try:
+            rmdir(cert_dir)
+        except:
+            pass
 
 
 def main() raises:

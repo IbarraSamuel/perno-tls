@@ -4,6 +4,7 @@ from std.atomic import Atomic
 from std.collections.string.string_span import _get_kgen_string
 from std.ffi import CStringSpan, c_int, c_long, c_size_t, c_uint
 from std.memory import (
+    ImmPointer,
     Layout,
     MutPointer,
     Pointer,
@@ -11,8 +12,8 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.os import getenv
-from std.os.path import exists
+from std.os import getenv, listdir
+from std.os.path import exists, isdir
 from std.sys import align_of
 
 from perno.core.traits import Send, Sync
@@ -171,7 +172,7 @@ def _ensure_callback_abi(ref lib: OpenSslLib):
 @inline(.always)
 def _recover_ctx_ex_data(
     ssl: Opaque,
-) -> Optional[MutPointer[SslCtxExData, MutUntrackedOrigin]]:
+) -> Optional[ImmPointer[SslCtxExData, ImmUntrackedOrigin]]:
     var idx = ssl_ctx_ex_index_cached()
     if idx < 0:
         return None
@@ -185,7 +186,7 @@ def _recover_ctx_ex_data(
         return None
     guard case .some(raw) = get_ctx_ex(ssl_ctx, idx) else:
         return None
-    return Optional(raw.unsafe_bitcast[SslCtxExData]())
+    return Optional(raw.unsafe_bitcast[SslCtxExData]().as_imm())
 
 
 @inline(.always)
@@ -472,10 +473,13 @@ def _sni_servername_cb(
 ) abi("C") -> c_int:
     guard case .some(snap_raw) = arg else:
         return SSL_TLSEXT_ERR_OK
-    var snap = snap_raw.unsafe_bitcast[SniTableSnapshot]()
+    var snap = snap_raw.unsafe_bitcast[SniTableSnapshot]().as_imm()
     ref lib = snap[]._backend.lib()
     var sni_opt = lib.ssl_get_servername(ssl, TLSEXT_NAMETYPE_host_name)
     guard case .some(sni_cstr) = sni_opt else:
+        if snap[].strict_sni:
+            al[] = SSL_AD_UNRECOGNIZED_NAME
+            return SSL_TLSEXT_ERR_ALERT_FATAL
         return SSL_TLSEXT_ERR_OK
 
     var matched = snap[].match_domain_bytes(sni_cstr.as_bytes())
@@ -560,7 +564,7 @@ def _ocsp_status_cb(ssl: Opaque, arg: OpaqueOpt) abi("C") -> c_int:
     if n <= 0:
         return SSL_TLSEXT_ERR_NOACK
 
-    ref lib = ex_ptr[].lib_ptr[]
+    ref lib = ex_ptr[].lib_ptr.as_imm()[]
     guard case .some(buf) = lib.crypto_malloc(c_size_t(n), None, c_int(0)) else:
         _ = lib.drain_errors()
         return SSL_TLSEXT_ERR_NOACK
@@ -607,7 +611,13 @@ def _ticket_key_evp_cb(
     guard case .some(tsnap) = ex_ptr[].ticket_snapshot else:
         return c_int(-1)
     return handle_ticket_key_evp_cb(
-        ex_ptr[].lib_ptr[], tsnap[], key_name, iv, cipher_ctx, mac_ctx, enc
+        ex_ptr[].lib_ptr.as_imm()[],
+        tsnap.as_imm()[],
+        key_name,
+        iv,
+        cipher_ctx,
+        mac_ctx,
+        enc,
     )
 
 
@@ -754,32 +764,46 @@ def _count_store_objects(ref lib: OpenSslLib, ctx: Opaque) -> Int:
     return n if n > 0 else 0
 
 
-def _try_load_verify_file(ref lib: OpenSslLib, ctx: Opaque, var path: String):
+def _try_load_verify_file(
+    ref lib: OpenSslLib, ctx: Opaque, var path: String
+) -> Bool:
     if path.byte_length() == 0 or not exists(path):
-        return
+        return False
+    var before = _count_store_objects(lib, ctx)
     var cstr = CStr(
         unsafe_from_ptr=path.as_c_string_span()
         .ptr()
         .as_imm()
         .unsafe_origin_cast[ImmUntrackedOrigin]()
     )
-    _ = lib.ssl_ctx_load_verify_file(ctx, cstr)
+    var rc = lib.ssl_ctx_load_verify_file(ctx, cstr)
     _ = path^
     _ = lib.drain_errors()
+    return rc == 1 and _count_store_objects(lib, ctx) > before
 
 
-def _try_load_verify_dir(ref lib: OpenSslLib, ctx: Opaque, var path: String):
-    if path.byte_length() == 0 or not exists(path):
-        return
+def _try_load_verify_dir(
+    ref lib: OpenSslLib, ctx: Opaque, var path: String
+) -> Bool:
+    if path.byte_length() == 0 or not exists(path) or not isdir(path):
+        return False
+    var has_entries: Bool
+    try:
+        has_entries = len(listdir(path)) > 0
+    except:
+        has_entries = False
+    if not has_entries:
+        return False
     var cstr = CStr(
         unsafe_from_ptr=path.as_c_string_span()
         .ptr()
         .as_imm()
         .unsafe_origin_cast[ImmUntrackedOrigin]()
     )
-    _ = lib.ssl_ctx_load_verify_dir(ctx, cstr)
+    var rc = lib.ssl_ctx_load_verify_dir(ctx, cstr)
     _ = path^
     _ = lib.drain_errors()
+    return rc == 1
 
 
 def _prewarm_trust_store(ref lib: OpenSslLib, ctx: Opaque):
@@ -818,16 +842,20 @@ def _configure_trust_store(
         return
 
     var env_file = getenv("SSL_CERT_FILE", "")
-    if env_file.byte_length() > 0:
-        _try_load_verify_file(lib, ctx, env_file^)
     var env_dir = getenv("SSL_CERT_DIR", "")
+    var loaded_env_file = False
+    var loaded_env_dir = False
+
+    if env_file.byte_length() > 0:
+        loaded_env_file = _try_load_verify_file(lib, ctx, env_file^)
     if env_dir.byte_length() > 0:
-        _try_load_verify_dir(lib, ctx, env_dir^)
+        loaded_env_dir = _try_load_verify_dir(lib, ctx, env_dir^)
 
-    _ = lib.ssl_ctx_set_default_verify_paths(ctx)
-    _ = lib.drain_errors()
+    if not loaded_env_file and not loaded_env_dir:
+        _ = lib.ssl_ctx_set_default_verify_paths(ctx)
+        _ = lib.drain_errors()
 
-    if _count_store_objects(lib, ctx) <= 0:
+    if not loaded_env_dir and _count_store_objects(lib, ctx) <= 0:
         var candidates = List[String]()
         var conda_prefix = getenv("CONDA_PREFIX", "")
         if conda_prefix.byte_length() > 0:
@@ -839,11 +867,11 @@ def _configure_trust_store(
         candidates.append(String("/etc/openssl/cert.pem"))
         for i in range(len(candidates)):
             var p = candidates[i]
-            _try_load_verify_file(lib, ctx, p^)
+            _ = _try_load_verify_file(lib, ctx, p^)
             if _count_store_objects(lib, ctx) >= 1:
                 break
 
-    if _count_store_objects(lib, ctx) <= 0:
+    if not loaded_env_dir and _count_store_objects(lib, ctx) <= 0:
         raise TlsError.TRUST_STORE_EMPTY
     _prewarm_trust_store(lib, ctx)
 
@@ -905,6 +933,12 @@ def _build_single_server_ctx(
                 | SSL_VERIFY_CLIENT_ONCE,
                 None,
             )
+
+        # Disable OpenSSL's globally-locked internal stateful session-ID cache;
+        # server-side resumption uses stateless session tickets exclusively.
+        _ = lib.ssl_ctx_ctrl(
+            ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_OFF, None
+        )
 
         if cfg.enable_tickets:
             _ = lib.ssl_ctx_set_timeout(ctx, c_long(cfg.ticket_timeout_secs))
@@ -1335,6 +1369,8 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
     var _current: Atomic[UInt64]
     var _acquiring: Atomic[UInt64]
     var _reload_lock: _ReloadSpinLock
+    var _config_gen: UInt64
+    var _ticket_gen: UInt64
 
     def __init__(
         out self,
@@ -1353,6 +1389,8 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
         self._current = Atomic[UInt64](UInt64(Int(box)))
         self._acquiring = Atomic[UInt64](UInt64(0))
         self._reload_lock = _ReloadSpinLock()
+        self._config_gen = UInt64(0)
+        self._ticket_gen = UInt64(0)
 
     def __deinit__(deinit self):
         var addr = self._current.load[ordering=.acquire]()
@@ -1393,12 +1431,18 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
 
     def reload(mut self, var new_config: TlsServerConfig) raises TlsError:
         """Atomically swaps active `SniTableSnapshot` while preserving `TicketKeyRing`.
+
+        Constructs all `SSL_CTX` objects completely outside `_reload_lock` and
+        commits under a brief generation-checked critical section.
         """
         new_config.validate()
 
-        self._reload_lock.lock()
-        try:
+        while True:
+            self._reload_lock.lock()
+            var observed_ticket_gen = self._ticket_gen
             var next_ring = self._ticket_ring.copy()
+            self._reload_lock.unlock()
+
             if new_config.enable_tickets and not next_ring:
                 next_ring = Optional(TicketKeyRing(self._backend))
 
@@ -1407,38 +1451,53 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
             )
             var new_box = _alloc_snapshot_box(snap^)
 
-            self._ticket_ring = next_ring^
-            self._config = new_config^
-            self._swap_and_release_old(new_box)
-        except err:
+            self._reload_lock.lock()
+            if self._ticket_gen == observed_ticket_gen:
+                self._ticket_ring = next_ring^
+                self._config = new_config^
+                self._config_gen += UInt64(1)
+                self._swap_and_release_old(new_box)
+                return
             self._reload_lock.unlock()
-            raise err
+            _release_snapshot_box(new_box)
 
     def rotate_ticket_keys(
         mut self, var new_primary: TicketKey
     ) raises TlsError:
         """Rotates `TicketKeyRing` and rebuilds `SniTableSnapshot` preserving active certs/config.
+
+        Builds the replacement snapshot completely outside `_reload_lock`.
         """
-        self._reload_lock.lock()
-        try:
+        while True:
+            self._reload_lock.lock()
+            var observed_config_gen = self._config_gen
+            var observed_ticket_gen = self._ticket_gen
+            var cfg_copy = self._config.copy()
+            var base_ring = self._ticket_ring.copy()
+            self._reload_lock.unlock()
+
             var next_ring: TicketKeyRing
-            if not self._ticket_ring:
-                next_ring = TicketKeyRing(self._backend, new_primary^)
+            if not base_ring:
+                next_ring = TicketKeyRing(self._backend, new_primary.copy())
             else:
-                next_ring = self._ticket_ring.unsafe_value().copy()
-                next_ring.rotate(new_primary^)
+                next_ring = base_ring.unsafe_value().copy()
+                next_ring.rotate(new_primary.copy())
 
             var ring_opt = Optional(next_ring.copy())
-            var snap = SniTableSnapshot.build(
-                self._backend, self._config, ring_opt
-            )
+            var snap = SniTableSnapshot.build(self._backend, cfg_copy, ring_opt)
             var new_box = _alloc_snapshot_box(snap^)
 
-            self._ticket_ring = Optional(next_ring^)
-            self._swap_and_release_old(new_box)
-        except err:
+            self._reload_lock.lock()
+            if (
+                self._config_gen == observed_config_gen
+                and self._ticket_gen == observed_ticket_gen
+            ):
+                self._ticket_ring = Optional(next_ring^)
+                self._ticket_gen += UInt64(1)
+                self._swap_and_release_old(new_box)
+                return
             self._reload_lock.unlock()
-            raise err
+            _release_snapshot_box(new_box)
 
     @inline(.always)
     def backend(self) -> OpenSsl3Backend:

@@ -110,7 +110,15 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
         backend: Optional[OpenSsl3Backend] = None,
     ) raises TlsError:
         config.validate()
-        var be = backend.value().copy() if backend else OpenSsl3Backend()
+        var be: OpenSsl3Backend
+        if case .some(ref explicit_be) = backend:
+            be = explicit_be.copy()
+        elif case .some(ref rs) = config.root_store:
+            be = rs.backend()
+        elif case .some(ref cc) = config.client_cert:
+            be = cc.backend()
+        else:
+            be = OpenSsl3Backend.shared()
         var sc: Optional[SessionCache] = None
         if (
             config.session_cache.max_entries > 0
@@ -143,10 +151,11 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
     def with_shard_local_cache(self) raises TlsError -> Self:
         """Clones this connector with an isolated lock-free `SessionCacheMode.SHARD_LOCAL` cache.
         """
-        var cfg = self._box[].config.copy()
+        ref box = self._box.as_imm()[]
+        var cfg = box.config.copy()
         cfg.session_cache.mode = SessionCacheMode.SHARD_LOCAL
         var sc: Optional[SessionCache] = None
-        if case .some(ref existing) = self._box[].session_cache:
+        if case .some(ref existing) = box.session_cache:
             sc = Optional(existing.clone_isolated())
         elif (
             cfg.session_cache.max_entries > 0
@@ -157,13 +166,13 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
 
     @inline(.always)
     def cache_len(self) -> Int:
-        if case .some(ref sc) = self._box[].session_cache:
+        if case .some(ref sc) = self._box.as_imm()[].session_cache:
             return sc.len()
         return 0
 
     @inline(.always)
     def clear_cache(self):
-        if case .some(ref sc) = self._box[].session_cache:
+        if case .some(ref sc) = self._box.as_imm()[].session_cache:
             sc.clear()
 
     def connect[
@@ -182,25 +191,24 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
         Closes/aborts `stream` before raising on any handshake failure, timeout,
         or `stop_token` cancellation so zero file descriptors leak.
         """
-        ref cfg = self._box[].config
+        ref box = self._box.as_imm()[]
+        ref cfg = box.config
         var wall_secs = _tls_wall_now_secs(io)
         var now_ns = io.io_now_ns()
 
         var cache_key = String()
-        if self._box[].session_cache:
+        if box.session_cache:
             var host_for_key = String(server_name)
             if case .some(ref ov) = cfg.sni_override:
                 if ov.byte_length() > 0:
                     host_for_key = String(server_name, "|", ov)
-            cache_key = make_session_cache_key(
-                host_for_key, port, self._box[].alpn_csv
-            )
+            cache_key = make_session_cache_key(host_for_key, port, box.alpn_csv)
 
         var session: TlsSession
         try:
             session = TlsSession.new_client(
                 self.backend(),
-                self._box[].ctx_guard.copy(),
+                box.ctx_guard.copy(),
                 server_name,
                 verify_mode=cfg.verify_mode,
                 sni_override=cfg.sni_override,
@@ -217,7 +225,7 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
             _abort_underlying_stream(stream^, io)
             raise err
 
-        var tls = TlsStream[S](stream^, session^, timeout)
+        var tls = TlsStream[S](stream^, session^)
         try:
             tls.handshake_with(io, timeout, stop_token)
             return tls^

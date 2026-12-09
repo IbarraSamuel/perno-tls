@@ -48,6 +48,7 @@ from perno_tls import (
     TlsServerConfig,
     TlsStream,
     TlsVerifyMode,
+    TlsVersion,
 )
 from perno_tls._compat import rebind_var
 from perno_tls.backend.openssl3 import OpenSsl3Backend
@@ -627,6 +628,391 @@ def test_unexpected_eof_not_masked() raises:
                 assert_true(got_connaborted)
                 assert_true(cli.last_tls_error() == TlsError.UNEXPECTED_EOF)
                 cli^.abort(io)
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+struct _SlowChunkedStream(AsyncRead, AsyncWrite, Movable):
+    """Test transport that sleeps on each small write to verify single-deadline write_all.
+    """
+
+    var writes: Int
+
+    def __init__(out self):
+        self.writes = 0
+
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        _ = buf
+        return 0
+
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        io.sleep(Duration.ms(30))
+        self.writes += 1
+        return 16 if len(data) > 16 else len(data)
+
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+
+def test_io_timeout_decoupled_and_single_deadline_write_all() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+        var connector = _make_connector(alpn="h2")
+
+        var tcp_l = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = tcp_l.local_addr()
+        with tcp_l^.closing(io) as l:
+            var l_ptr = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            var acc_copy = acceptor.copy()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[SimProactor],
+                    var arg: Tuple[
+                        MutPointer[TcpListener, MutUntrackedOrigin], TlsAcceptor
+                    ],
+                ) raises:
+                    var raw = arg[0][].accept(io2)
+                    var srv = arg[1].accept(
+                        io2, raw^, timeout=Optional(Duration.secs(5))
+                    )
+                    # Handshake timeout MUST NOT persist as post-handshake io_timeout!
+                    assert_true(srv.io_timeout is None)
+                    srv^.close(io2)
+
+                grp[].spawn(
+                    io, (l_ptr, acc_copy^), _srv, usable_stack_bytes=262144
+                )
+                var raw_cli = TcpStream.connect(io, addr)
+                var cli = connector.connect(
+                    io,
+                    raw_cli^,
+                    "localhost",
+                    timeout=Optional(Duration.secs(5)),
+                )
+                # Handshake timeout MUST NOT persist as post-handshake io_timeout!
+                assert_true(cli.io_timeout is None)
+                cli^.close(io)
+
+        # Single-deadline write_all: 4x16B chunks each sleeping 30ms exceeds 50ms total deadline
+        var be = OpenSsl3Backend()
+        var cfg_s = TlsServerConfig(
+            CertKeyPair.from_pem_bytes(
+                s_chain.as_bytes(),
+                SERVER_KEY_PEM.as_bytes(),
+                Optional(be.copy()),
+            )
+        )
+        var s_ctrl = ServerSnapshotController(be.copy(), cfg_s^)
+        var sg = s_ctrl.acquire()
+        var cli_cfg = TlsClientConfig(
+            verify_mode=TlsVerifyMode.INSECURE_SKIP_VERIFY
+        )
+        var c_owner = ClientSslCtxOwner.build(be, cli_cfg)
+        var cg = ClientSslCtxGuard(c_owner^)
+        var t_now = VALID_NOT_BEFORE_SECS + 10_000
+        var srv_sess = TlsSession.new_server(
+            be, sg^, verify_time_secs=Optional(t_now)
+        )
+        var cli_sess = TlsSession.new_client(
+            be,
+            cg^,
+            "localhost",
+            verify_mode=TlsVerifyMode.INSECURE_SKIP_VERIFY,
+            verify_time_secs=Optional(t_now),
+        )
+        for _ in range(32):
+            var cs = cli_sess.handshake_step()
+            while cli_sess.net_pending() > 0:
+                var rv = cli_sess.net_read_view()
+                var wv = srv_sess.net_write_view()
+                var n = len(rv) if len(rv) <= len(wv) else len(wv)
+                for i in range(n):
+                    wv[i] = rv[i]
+                cli_sess.net_read_commit(n)
+                srv_sess.net_write_commit(n)
+            var ss = srv_sess.handshake_step()
+            while srv_sess.net_pending() > 0:
+                var rv = srv_sess.net_read_view()
+                var wv = cli_sess.net_write_view()
+                var n = len(rv) if len(rv) <= len(wv) else len(wv)
+                for i in range(n):
+                    wv[i] = rv[i]
+                srv_sess.net_read_commit(n)
+                cli_sess.net_write_commit(n)
+            if cs.is_done() and ss.is_done():
+                break
+
+        var slow = TlsStream[_SlowChunkedStream](
+            _SlowChunkedStream(), cli_sess^
+        )
+        var big = List[UInt8](length=40_000, fill=UInt8(0x41))
+        var timed_out = False
+        try:
+            slow.write_all(io, Span(big), timeout=Optional(Duration.ms(50)))
+        except err:
+            timed_out = err == IoError.TIMED_OUT
+        assert_true(
+            timed_out,
+            "TlsStream.write_all must enforce a single overall deadline",
+        )
+        slow^.abort(io)
+        _ = srv_sess^
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def test_write_chain_coalescing_accessors_and_cert_chain_rfc4514() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+        var connector = _make_connector(alpn="h2", alpn_required=True)
+
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        # Build a mixed payload: 10 small segments + 18 KiB large segment + 4 small segments
+        var expected = List[UInt8]()
+        var chain = BufChain()
+        for i in range(10):
+            var chunk = List[UInt8](length=500, fill=UInt8(0x30 + i))
+            for b in chunk:
+                expected.append(b)
+            chain.push(Bytes.copy_from(Span(chunk)))
+        var large = List[UInt8](length=18_000, fill=UInt8(0x7A))
+        for b in large:
+            expected.append(b)
+        chain.push(Bytes.copy_from(Span(large)))
+        for i in range(4):
+            var tail = List[UInt8](length=300, fill=UInt8(0x61 + i))
+            for b in tail:
+                expected.append(b)
+            chain.push(Bytes.copy_from(Span(tail)))
+        var expected_len = len(expected)
+
+        with listener^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises {imm expected_len}:
+                    var st = lptr[].accept(io2)
+                    assert_true(st.fd() >= Int32(0))
+                    assert_equal(st.selected_alpn().value(), "h2")
+                    assert_equal(st.server_name().value(), "localhost")
+                    assert_true(
+                        st.protocol_version() == Optional(TlsVersion.TLS_1_3)
+                    )
+                    assert_false(st.is_resumed())
+                    assert_false(st.is_read_eof())
+                    _ = st.peer_addr(io2)
+                    _ = st.local_addr(io2)
+                    with st^.closing(io2) as s:
+                        assert_equal(s.selected_alpn().value(), "h2")
+                        assert_equal(s.server_name().value(), "localhost")
+                        assert_true(s.fd() >= Int32(0))
+                        _ = s.peer_addr(io2)
+                        _ = s.local_addr(io2)
+                        var rx = List[UInt8](length=expected_len, fill=UInt8(0))
+                        read_exact(s[], io2, Span(rx))
+                        s.write_all(io2, Span(rx))
+
+                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                var cli = connector.connect_addr(io, addr, "localhost")
+                assert_equal(cli.selected_alpn().value(), "h2")
+                assert_equal(cli.server_name().value(), "localhost")
+                assert_true(
+                    cli.protocol_version() == Optional(TlsVersion.TLS_1_3)
+                )
+                assert_false(cli.is_resumed())
+                assert_false(cli.is_read_eof())
+                assert_true(cli.fd() >= Int32(0))
+                assert_equal(cli.peer_addr(io).port(), addr.port())
+                _ = cli.local_addr(io)
+
+                # Verify full peer cert chain (leaf + intermediate, deduplicated) & RFC 4514 DN
+                var info = cli.connection_info()
+                assert_equal(len(info.peer_cert_chain_der), 2)
+                assert_equal(
+                    len(info.peer_cert_chain_der[0]),
+                    len(info.peer_cert_der.value()),
+                )
+                var subj = info.peer_subject.value()
+                assert_equal(subj, "CN=localhost")
+                assert_false(subj.startswith("/"))
+                assert_true(info.peer_issuer.value().startswith("CN="))
+
+                with cli^.closing(io) as c:
+                    var wrote = c.write_chain(io, chain)
+                    assert_equal(wrote, expected_len)
+                    assert_true(chain.is_empty())
+                    var got = List[UInt8](length=expected_len, fill=UInt8(0))
+                    read_exact(c[], io, Span(got))
+                    for i in range(expected_len):
+                        assert_equal(got[i], expected[i])
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def test_close_wait_peer_close_notify_bounded_timeout() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+
+        var store = RootCertStore.empty()
+        _ = store.add_pem_bytes(CA_CERT_PEM.as_bytes())
+        var cli_cfg = TlsClientConfig(
+            root_store=Optional(store^),
+            tls_config=TlsConfig(wait_for_peer_close_notify=True),
+        )
+        var connector = TlsConnector(cli_cfg^)
+
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _silent_srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var st = lptr[].accept(io2)
+                    # Hold socket open for 10s without sending close_notify
+                    io2.sleep(Duration.secs(10))
+                    st^.abort(io2)
+
+                grp[].spawn(io, lp, _silent_srv, usable_stack_bytes=262144)
+
+                var cli = connector.connect_addr(io, addr, "localhost")
+                assert_true(cli.io_timeout is None)
+                var t0 = io.proactor_ptr()[].wall_now_ns()
+                # close_timeout=None AND io_timeout=None MUST NOT hang forever
+                var got_timeout = False
+                try:
+                    cli^.close(io)
+                except err:
+                    got_timeout = err == IoError.TIMED_OUT
+                var elapsed_ns = io.proactor_ptr()[].wall_now_ns() - t0
+                assert_true(got_timeout)
+                # Bounded near DEFAULT_CLOSE_NOTIFY_TIMEOUT (5s), well under peer's 10s sleep
+                assert_true(elapsed_ns >= Int64(4_000_000_000))
+                assert_true(elapsed_ns < Int64(8_000_000_000))
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def test_tls12_handshake_roundtrip_and_ticket_resumption() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var s_chain = server_chain_pem()
+        var srv_cfg = TlsServerConfig(
+            CertKeyPair.from_pem_bytes(
+                s_chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+            ),
+            enable_tickets=True,
+            tls_config=TlsConfig(
+                min_version=TlsVersion.TLS_1_2,
+                max_version=TlsVersion.TLS_1_2,
+                alpn_protocols=[String("http/1.1")],
+            ),
+        )
+        var acceptor = TlsAcceptor(srv_cfg^)
+
+        var store = RootCertStore.empty()
+        _ = store.add_pem_bytes(CA_CERT_PEM.as_bytes())
+        var cli_cfg = TlsClientConfig(
+            root_store=Optional(store^),
+            session_cache=SessionCacheConfig(
+                max_entries=8,
+                ttl=Duration.secs(60),
+                mode=SessionCacheMode.SHARED,
+            ),
+            tls_config=TlsConfig(
+                min_version=TlsVersion.TLS_1_2,
+                max_version=TlsVersion.TLS_1_2,
+                alpn_protocols=[String("http/1.1")],
+            ),
+        )
+        var connector = TlsConnector(cli_cfg^)
+
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    for _ in range(2):
+                        var st = lptr[].accept(io2)
+                        with st^.closing(io2) as s:
+                            assert_true(
+                                s.protocol_version()
+                                == Optional(TlsVersion.TLS_1_2)
+                            )
+                            var buf = Array[UInt8, 16](fill=UInt8(0))
+                            read_exact(s[], io2, Span(buf)[0:5])
+                            s.write_all(io2, Span(buf)[0:5])
+
+                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                # Conn 1: full TLS 1.2 handshake -> issues stateless session ticket
+                var c1 = connector.connect_addr(io, addr, "localhost")
+                with c1^.closing(io) as s1:
+                    assert_true(
+                        s1.protocol_version() == Optional(TlsVersion.TLS_1_2)
+                    )
+                    assert_equal(s1.selected_alpn().value(), "http/1.1")
+                    assert_false(s1.is_resumed())
+                    s1.write_all(io, Bytes.from_static("tls12").as_span())
+                    var rx = Array[UInt8, 16](fill=UInt8(0))
+                    read_exact(s1[], io, Span(rx)[0:5])
+                    assert_equal(
+                        String(unsafe_from_utf8=Span(rx)[0:5]), "tls12"
+                    )
+
+                # Conn 2: TLS 1.2 ticket resumption
+                var c2 = connector.connect_addr(io, addr, "localhost")
+                with c2^.closing(io) as s2:
+                    assert_true(
+                        s2.protocol_version() == Optional(TlsVersion.TLS_1_2)
+                    )
+                    assert_true(s2.is_resumed())
+                    s2.write_all(io, Bytes.from_static("resum").as_span())
+                    var rx2 = Array[UInt8, 16](fill=UInt8(0))
+                    read_exact(s2[], io, Span(rx2)[0:5])
+                    assert_equal(
+                        String(unsafe_from_utf8=Span(rx2)[0:5]), "resum"
+                    )
         return True
 
     assert_true(sim_run(_entry, strict_fds=True).into_value())

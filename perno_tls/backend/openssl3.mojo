@@ -1,8 +1,18 @@
 """OpenSSL 3.x implementation of `TlsBackend` with refcounted `OSSL_LIB_CTX` teardown."""
 
+from std.atomic import Atomic
+from std.collections.string.string_span import _get_kgen_string
 from std.ffi import c_int, c_long, c_size_t
-from std.memory import ArcPointer, Pointer
+from std.memory import (
+    ArcPointer,
+    Layout,
+    MutPointer,
+    Pointer,
+    alloc,
+)
+from std.sys import align_of
 
+from perno.sys.arch import cpu_relax
 from perno_tls.backend.`trait` import (
     BioHandle,
     TlsBackend,
@@ -15,6 +25,41 @@ from perno_tls.ffi.openssl3 import (
     OpaqueOpt,
     OpenSslLib,
 )
+
+
+comptime _SHARED_ZERO_U64: UInt64 = 0
+
+
+@inline(.never)
+def _shared_backend_lock_slot() -> (
+    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+):
+    var raw = Pointer[UInt64, MutUntrackedOrigin](
+        _mlir_value=__mlir_op.`pop.global_alloc`[
+            name=_get_kgen_string["_perno_tls_shared_backend_lock"](),
+            count=Int(1).__mlir_index__(),
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            alignment=align_of[UInt64]().__mlir_index__(),
+            initializer=_SHARED_ZERO_U64,
+        ]()
+    )
+    return raw.unsafe_bitcast[Atomic[UInt64]]()
+
+
+@inline(.never)
+def _shared_backend_ptr_slot() -> (
+    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+):
+    var raw = Pointer[UInt64, MutUntrackedOrigin](
+        _mlir_value=__mlir_op.`pop.global_alloc`[
+            name=_get_kgen_string["_perno_tls_shared_backend_ptr"](),
+            count=Int(1).__mlir_index__(),
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            alignment=align_of[UInt64]().__mlir_index__(),
+            initializer=_SHARED_ZERO_U64,
+        ]()
+    )
+    return raw.unsafe_bitcast[Atomic[UInt64]]()
 
 
 struct OpenSsl3Backend(TlsBackend):
@@ -33,6 +78,55 @@ struct OpenSsl3Backend(TlsBackend):
 
     def __init__(out self, var lib: ArcPointer[OpenSslLib]):
         self._lib = lib^
+
+    @staticmethod
+    def shared() raises TlsError -> Self:
+        """Returns a process-wide shared default `OpenSsl3Backend` (`ArcPointer[OpenSslLib]`).
+
+        Avoids repeating `dlopen` + symbol resolution + `OSSL_LIB_CTX_new()` when
+        callers omit an explicit `backend` across `CertKeyPair`, `RootCertStore`,
+        `TlsAcceptor`, `TlsConnector`, and `TicketKey.generate()`.
+        """
+        var ptr_slot = _shared_backend_ptr_slot()
+        var raw = ptr_slot[].load[ordering=.acquire]()
+        if raw != UInt64(0):
+            var p = MutPointer[ArcPointer[OpenSslLib], MutUntrackedOrigin](
+                unsafe_from_address=Int(raw)
+            ).as_imm()
+            return Self(p[].copy())
+
+        var lock = _shared_backend_lock_slot()
+        while True:
+            var expected = UInt64(0)
+            if lock[].compare_exchange[
+                success_ordering=.acquire, failure_ordering=.relaxed
+            ](expected, UInt64(1)):
+                break
+            while lock[].load[ordering=.relaxed]() != UInt64(0):
+                cpu_relax()
+
+        raw = ptr_slot[].load[ordering=.relaxed]()
+        if raw != UInt64(0):
+            var p = MutPointer[ArcPointer[OpenSslLib], MutUntrackedOrigin](
+                unsafe_from_address=Int(raw)
+            ).as_imm()
+            var cloned = p[].copy()
+            lock[].store[ordering=.release](UInt64(0))
+            return Self(cloned^)
+
+        var arc: ArcPointer[OpenSslLib]
+        try:
+            arc = ArcPointer(OpenSslLib())
+        except err:
+            lock[].store[ordering=.release](UInt64(0))
+            raise err
+
+        var mem = alloc(Layout[ArcPointer[OpenSslLib]].single())
+        var box_ptr = mem^.into_thin().unsafe_leak()
+        box_ptr.unsafe_write(arc.copy())
+        ptr_slot[].store[ordering=.release](UInt64(Int(box_ptr)))
+        lock[].store[ordering=.release](UInt64(0))
+        return Self(arc^)
 
     def lib[
         self_life: ImmOrigin

@@ -10,10 +10,12 @@ hot path in default BIO mode (`32_768` B rings, `release_buffers=False`) for:
 
 from std.benchmark import keep
 from std.collections import Array, List
-from std.memory import MutPointer, Pointer
+from std.ffi import c_size_t, external_call
+from std.memory import MutOpaquePointer, MutPointer, Pointer
 from std.testing import TestSuite, assert_equal, assert_true
 
 from perno import FiberIo, RuntimeConfig, SockAddr, TcpListener, TcpStream
+from perno.bytes import BufChain, Bytes
 from perno.io.stream import read_exact
 from perno.sched import RuntimeApp
 from perno.spi import Proactor, Runtime, with_default_runtime
@@ -68,7 +70,36 @@ def test_alloc_spy_probe_interception() raises:
         spy.count() > UInt64(0),
         "alloc_spy must intercept heap allocations when active",
     )
+    assert_true(
+        spy.non_wpacket_count() > UInt64(0),
+        "non-OpenSSL allocation must appear in non_wpacket_count()",
+    )
     _ = probe^
+
+    # Regression: a 40-byte Mojo List allocation must NOT be exempted!
+    spy.reset()
+    var probe40 = List[UInt8](capacity=40)
+    probe40.append(UInt8(40))
+    keep(probe40.unsafe_ptr())
+    assert_true(
+        spy.non_wpacket_count() > UInt64(0),
+        "40-byte Mojo List allocation must be caught by non_wpacket_count()",
+    )
+    _ = probe40^
+
+    # Regression: a direct 40-byte C malloc outside libcrypto/libssl must NOT be exempted!
+    spy.reset()
+    var raw40 = external_call[
+        "malloc", Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    ](c_size_t(40))
+    keep(raw40)
+    assert_equal(
+        spy.non_wpacket_count(),
+        UInt64(1),
+        "40-byte non-OpenSSL malloc must never be exempted as WPACKET_SUB",
+    )
+    if case .some(p) = raw40:
+        external_call["free", NoneType](p)
 
 
 def _run_zero_steady_state_tls_stream[
@@ -140,6 +171,76 @@ def _run_zero_steady_state_tls_stream[
                             (
                                 "TlsStream steady-state exceeded bare OpenSSL"
                                 " 3.x WPACKET_SUB bound"
+                            ),
+                        )
+                        # Verify zero-alloc metadata accessors hit strictly 0 allocs
+                        spy_ptr[].reset()
+                        for _ in range(32):
+                            var alpn = c.selected_alpn()
+                            var sni = c.server_name()
+                            var ver = c.protocol_version()
+                            var res = c.is_resumed()
+                            var eof = c.is_read_eof()
+                            var f = c.fd()
+                            keep(alpn)
+                            keep(sni)
+                            keep(ver)
+                            keep(res)
+                            keep(eof)
+                            keep(f)
+                        assert_equal(
+                            spy_ptr[].count(),
+                            UInt64(0),
+                            (
+                                "zero-alloc TLS metadata accessors must hit 0"
+                                " allocs"
+                            ),
+                        )
+
+                    # Verify write_chain coalesces 8x128B segments into 1 record
+                    var ch_rx = Array[UInt8, 1024](fill=UInt8(0))
+                    var seg = Bytes.from_static(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    )
+                    var warm_ch = BufChain()
+                    for _ in range(8):
+                        warm_ch.push(seg.copy())
+                    _ = c.write_chain(io, warm_ch)
+                    read_exact(c[], io, Span(ch_rx))
+
+                    # Pre-build chains outside the spy window so BufChain setup isn't counted
+                    var chains = List[BufChain](capacity=8)
+                    for _ in range(8):
+                        var ch = BufChain()
+                        for _ in range(8):
+                            ch.push(seg.copy())
+                        chains.append(ch^)
+                    if spy_ptr[].active:
+                        spy_ptr[].reset()
+                    for i in range(8):
+                        _ = c.write_chain(io, chains[i])
+                        read_exact(c[], io, Span(ch_rx))
+                    if spy_ptr[].active:
+                        var non_wp_ch = spy_ptr[].non_wpacket_count()
+                        var total_ch = spy_ptr[].count()
+                        if non_wp_ch != UInt64(0):
+                            spy_ptr[].dump_recent()
+                        assert_equal(
+                            non_wp_ch,
+                            UInt64(0),
+                            (
+                                "TlsStream.write_chain coalesced steady-state"
+                                " must hit 0 non-WPACKET allocs"
+                            ),
+                        )
+                        # Without coalescing, 8x8=64 client SSL_writes would emit >=128 WPACKET allocs;
+                        # coalesced into 1 record per chain => ~8 client + ~8 server writes (<= 64 total).
+                        assert_true(
+                            total_ch <= UInt64(64),
+                            (
+                                "TlsStream.write_chain must coalesce 8x128B"
+                                " segments into 1 TLS record"
                             ),
                         )
                     assert_equal(rx[0], UInt8(0x5A))

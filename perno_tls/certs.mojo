@@ -8,6 +8,7 @@ from perno_tls.backend.`trait` import EvpPkeyHandle, X509Handle
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.error import TlsError
 from perno_tls.ffi.openssl3 import (
+    OPENSSL_C_INT_MAX,
     ImmBytePtr,
     ImmOpaque,
     Opaque,
@@ -40,7 +41,7 @@ def _cleanse_byte_list(ref lib: OpenSslLib, mut buf: List[UInt8]):
 def _parse_pem_x509_chain(
     ref lib: OpenSslLib, pem: Span[UInt8, _]
 ) raises TlsError -> List[X509Handle]:
-    if len(pem) == 0:
+    if len(pem) == 0 or len(pem) > OPENSSL_C_INT_MAX:
         raise TlsError.INVALID_PEM
     var raw_ptr = (
         pem.unsafe_ptr()
@@ -109,7 +110,7 @@ def _resolve_backend(
 ) raises TlsError -> OpenSsl3Backend:
     if case .some(ref be) = backend:
         return be.copy()
-    return OpenSsl3Backend()
+    return OpenSsl3Backend.shared()
 
 
 struct CertKeyPair(Copyable, Deinitable, Movable, Send, Sync):
@@ -157,11 +158,16 @@ struct CertKeyPair(Copyable, Deinitable, Movable, Send, Sync):
     ) raises TlsError -> Self:
         """Parses a PEM certificate chain (leaf first) and PEM private key purely in memory.
         """
-        if len(cert_chain_pem) == 0 or len(private_key_pem) == 0:
+        if (
+            len(cert_chain_pem) == 0
+            or len(private_key_pem) == 0
+            or len(private_key_pem) > OPENSSL_C_INT_MAX
+        ):
             raise TlsError.INVALID_PEM
 
         var be = _resolve_backend(backend)
         ref lib = be.lib()
+        var lctx = lib.libctx()
 
         var chain = _parse_pem_x509_chain(lib, cert_chain_pem)
 
@@ -179,7 +185,9 @@ struct CertKeyPair(Copyable, Deinitable, Movable, Send, Sync):
             _free_x509_list(lib, chain)
             raise TlsError.INVALID_PEM
 
-        var pkey_opt = lib.pem_read_bio_private_key(key_bio, None, None, None)
+        var pkey_opt = lib.pem_read_bio_private_key_ex(
+            key_bio, None, None, None, lctx, None
+        )
         _ = lib.drain_errors()
         _ = lib.bio_free(key_bio)
         guard case .some(pkey) = pkey_opt else:
@@ -231,6 +239,7 @@ struct CertKeyPair(Copyable, Deinitable, Movable, Send, Sync):
 
         var be = _resolve_backend(backend)
         ref lib = be.lib()
+        var lctx = lib.libctx()
 
         var chain = List[X509Handle](capacity=len(cert_der_chain))
         for i in range(len(cert_der_chain)):
@@ -260,8 +269,8 @@ struct CertKeyPair(Copyable, Deinitable, Movable, Send, Sync):
             .unsafe_origin_cast[ImmUntrackedOrigin]()
         )
         var kpp = Pointer(to=kp).unsafe_origin_cast[MutUntrackedOrigin]()
-        var pkey_opt = lib.d2i_auto_private_key(
-            None, kpp, c_long(len(private_key_der))
+        var pkey_opt = lib.d2i_auto_private_key_ex(
+            None, kpp, c_long(len(private_key_der)), lctx, None
         )
         _ = kp
         _ = lib.drain_errors()
@@ -616,3 +625,21 @@ struct StaticCertResolver(CertResolver, Deinitable):
     @inline(.always)
     def default_cert(self) -> ref[self] CertKeyPair:
         return self._default_cert
+
+    def to_sni_entries(self) -> List[SniEntry]:
+        """Materializes exact and wildcard `SniEntry` values for `TlsServerConfig`.
+        """
+        var total = len(self._exact_names) + len(self._wildcard_suffixes)
+        var out = List[SniEntry](capacity=total)
+        for i in range(len(self._exact_names)):
+            out.append(
+                SniEntry(self._exact_names[i], self._exact_certs[i].copy())
+            )
+        for i in range(len(self._wildcard_suffixes)):
+            out.append(
+                SniEntry(
+                    String("*", self._wildcard_suffixes[i]),
+                    self._wildcard_certs[i].copy(),
+                )
+            )
+        return out^

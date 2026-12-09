@@ -4,7 +4,13 @@ from std.ffi import c_long
 
 from perno.core.duration import Duration
 from perno.core.traits import Send
-from perno_tls.certs import CertKeyPair, OcspResponse, RootCertStore, SniEntry
+from perno_tls.certs import (
+    CertKeyPair,
+    OcspResponse,
+    RootCertStore,
+    SniEntry,
+    StaticCertResolver,
+)
 from perno_tls.error import TlsError
 from perno_tls.ffi.openssl3 import TLS1_2_VERSION, TLS1_3_VERSION
 
@@ -329,6 +335,32 @@ struct TlsServerConfig(Copyable, Deinitable, Movable, Send):
         self.enable_tickets = copy.enable_tickets
         self.ticket_timeout_secs = copy.ticket_timeout_secs
         self.tls_config = copy.tls_config.copy()
+
+    @staticmethod
+    def from_resolver(
+        resolver: StaticCertResolver,
+        *,
+        strict_sni: Bool = False,
+        client_auth: ClientAuthMode = ClientAuthMode.NONE,
+        var client_ca_store: Optional[RootCertStore] = None,
+        var ocsp_response: Optional[OcspResponse] = None,
+        enable_tickets: Bool = True,
+        ticket_timeout_secs: Int = 3600,
+        var tls_config: TlsConfig = TlsConfig(),
+    ) -> Self:
+        """Constructs a `TlsServerConfig` populated from a `StaticCertResolver`.
+        """
+        return Self(
+            resolver.default_cert().copy(),
+            sni_entries=resolver.to_sni_entries(),
+            strict_sni=strict_sni,
+            client_auth=client_auth,
+            client_ca_store=client_ca_store^,
+            ocsp_response=ocsp_response^,
+            enable_tickets=enable_tickets,
+            ticket_timeout_secs=ticket_timeout_secs,
+            tls_config=tls_config^,
+        )
 
     def validate(self) raises TlsError:
         self.tls_config.validate()

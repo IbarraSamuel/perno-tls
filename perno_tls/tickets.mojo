@@ -62,6 +62,12 @@ struct TicketKey(Copyable, Deinitable, Movable, Send):
         _zero_array(self.hmac_key)
 
     @staticmethod
+    def generate() raises TlsError -> Self:
+        """Generates a cryptographically random 80-byte ticket key using the shared default OpenSSL 3.x backend.
+        """
+        return Self.generate(OpenSsl3Backend.shared())
+
+    @staticmethod
     def generate(backend: OpenSsl3Backend) raises TlsError -> Self:
         """Generates a cryptographically random 80-byte ticket key via `RAND_bytes_ex`.
         """
@@ -260,9 +266,9 @@ struct TicketKeyRing(Copyable, Deinitable, Movable, Send, Sync):
 
 @inline(.always)
 def _init_hmac_sha256(
-    ref lib: OpenSslLib,
+    lib: OpenSslLib,
     mac_ctx: Opaque,
-    ref key: TicketKey,
+    key: TicketKey,
 ) -> Bool:
     var digest_key = StaticString("digest")
     var sha256_val = StaticString("SHA256")
@@ -311,8 +317,8 @@ def _init_hmac_sha256(
 
 
 def handle_ticket_key_evp_cb(
-    ref lib: OpenSslLib,
-    ref snapshot: TicketKeySnapshot,
+    lib: OpenSslLib,
+    snapshot: TicketKeySnapshot,
     key_name: BytePtr,
     iv: BytePtr,
     cipher_ctx: Opaque,
