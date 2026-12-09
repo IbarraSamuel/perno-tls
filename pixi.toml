@@ -25,18 +25,18 @@ extra-args = ["--Werror"]
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "ac7cc50178a51e2e0470addec370e7dcdba6c921" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "7b0374142c1a7d0bf10e8ba499be10255121609c" }
 
 [package.run-dependencies]
 openssl = ">=3.0,<4"
 ca-certificates = "*"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "ac7cc50178a51e2e0470addec370e7dcdba6c921" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "7b0374142c1a7d0bf10e8ba499be10255121609c" }
 
 [dependencies]
 mojo = "==1.3.0.dev2026120805"
 openssl = ">=3.0,<4"
 ca-certificates = "*"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "ac7cc50178a51e2e0470addec370e7dcdba6c921" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "7b0374142c1a7d0bf10e8ba499be10255121609c" }
 
 [tasks]
 format = "sh -c 'set -e; dirs=\"\"; for d in perno_tls tests examples bench; do if [ -d \"$d\" ]; then dirs=\"$dirs $d\"; fi; done; mojo format $dirs'"
