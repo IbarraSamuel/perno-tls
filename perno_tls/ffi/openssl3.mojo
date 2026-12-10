@@ -453,6 +453,9 @@ comptime FnX509UpRef = def(Opaque) thin abi("C") -> c_int
 comptime FnI2dX509 = def(
     Opaque, MutPointer[Optional[BytePtr], MutUntrackedOrigin]
 ) thin abi("C") -> c_int
+comptime FnI2dSslSession = def(
+    Opaque, Optional[MutPointer[Optional[BytePtr], MutUntrackedOrigin]]
+) thin abi("C") -> c_int
 comptime FnD2iObj = def(
     OpaqueOpt, MutPointer[ImmBytePtr, MutUntrackedOrigin], c_long
 ) thin abi("C") -> OpaqueOpt
@@ -677,6 +680,8 @@ struct OpenSslLib(Deinitable, Movable):
     var _ssl_set_session: FnSslSetSession
     var _ssl_session_up_ref: FnSslSessionUpRef
     var _ssl_session_free: FnSslSessionFree
+    var _i2d_ssl_session: FnI2dSslSession
+    var _d2i_ssl_session: FnD2iObj
     var _ssl_get_current_cipher: FnSslGetCurrentCipher
     var _ssl_cipher_get_name: FnSslCipherGetName
     var _ssl_version: FnSslUnaryInt
@@ -1040,6 +1045,12 @@ struct OpenSslLib(Deinitable, Movable):
         )
         self._ssl_session_free = _resolve_sym[FnSslSessionFree](
             ssl_dl, "SSL_SESSION_free"
+        )
+        self._i2d_ssl_session = _resolve_sym[FnI2dSslSession](
+            ssl_dl, "i2d_SSL_SESSION"
+        )
+        self._d2i_ssl_session = _resolve_sym[FnD2iObj](
+            ssl_dl, "d2i_SSL_SESSION"
         )
         self._ssl_get_current_cipher = _resolve_sym[FnSslGetCurrentCipher](
             ssl_dl, "SSL_get_current_cipher"
@@ -2033,6 +2044,27 @@ struct OpenSslLib(Deinitable, Movable):
     def ssl_session_free(self, sess: Opaque):
         self._ssl_session_free(sess)
         _pin_lib(self)
+
+    @inline(.always)
+    def i2d_ssl_session(
+        self,
+        sess: Opaque,
+        out_buf: Optional[MutPointer[Optional[BytePtr], MutUntrackedOrigin]],
+    ) -> c_int:
+        var r = self._i2d_ssl_session(sess, out_buf)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
+    def d2i_ssl_session(
+        self,
+        ps: OpaqueOpt,
+        in_buf: MutPointer[ImmBytePtr, MutUntrackedOrigin],
+        length: c_long,
+    ) -> OpaqueOpt:
+        var r = self._d2i_ssl_session(ps, in_buf, length)
+        _pin_lib(self)
+        return r
 
     @inline(.always)
     def ssl_get_current_cipher(self, ssl: Opaque) -> OpaqueOpt:

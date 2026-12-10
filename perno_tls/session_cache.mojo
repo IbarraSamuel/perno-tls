@@ -2,6 +2,7 @@
 
 from std.atomic import Atomic
 from std.collections import Dict
+from std.ffi import c_long
 from std.memory import (
     Layout,
     MutPointer,
@@ -15,7 +16,7 @@ from perno.spi import Send, SpinLock, Sync
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.config import SessionCacheConfig, SessionCacheMode
 from perno_tls.error import TlsError
-from perno_tls.ffi.openssl3 import Opaque, OpenSslLib
+from perno_tls.ffi.openssl3 import BytePtr, ImmBytePtr, Opaque, OpenSslLib
 
 
 def make_session_cache_key(
@@ -42,7 +43,7 @@ def format_alpn_csv(protocols: List[String]) -> String:
 
 struct _CacheNode(Copyable, Movable):
     var key: String
-    var session: Optional[Opaque]
+    var der: List[UInt8]
     var expires_at_ns: UInt64
     var prev: Int
     var next: Int
@@ -50,11 +51,60 @@ struct _CacheNode(Copyable, Movable):
 
     def __init__(out self):
         self.key = String()
-        self.session = None
+        self.der = List[UInt8]()
         self.expires_at_ns = 0
         self.prev = -1
         self.next = -1
         self.alive = False
+
+
+def _serialize_ssl_session(
+    ref lib: OpenSslLib, sess: Opaque
+) -> Optional[List[UInt8]]:
+    """Serializes an `SSL_SESSION*` to DER bytes so cached sessions never alias across threads.
+    """
+    var n = Int(lib.i2d_ssl_session(sess, None))
+    if n <= 0:
+        _ = lib.drain_errors()
+        return None
+    var der = List[UInt8](length=n, fill=UInt8(0))
+    var out_p: Optional[BytePtr] = Optional(
+        der.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var wrote = Int(
+        lib.i2d_ssl_session(
+            sess,
+            Optional(
+                Pointer(to=out_p).unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+        )
+    )
+    _ = out_p
+    if wrote <= 0:
+        _ = lib.drain_errors()
+        return None
+    if wrote < n:
+        der.resize(wrote, UInt8(0))
+    return Optional(der^)
+
+
+def _deserialize_ssl_session(
+    ref lib: OpenSslLib, ref der: List[UInt8]
+) -> Optional[Opaque]:
+    """Deserializes DER bytes into a fresh, unshared `SSL_SESSION*` owned by the caller.
+    """
+    if len(der) == 0:
+        return None
+    var p: ImmBytePtr = (
+        der.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    var pp = Pointer(to=p).unsafe_origin_cast[MutUntrackedOrigin]()
+    var sess_opt = lib.d2i_ssl_session(None, pp, c_long(len(der)))
+    _ = p
+    if not sess_opt:
+        _ = lib.drain_errors()
+        return None
+    return sess_opt
 
 
 struct SessionCacheState(Deinitable, not Movable):
@@ -129,11 +179,8 @@ struct SessionCacheState(Deinitable, not Movable):
         self._head = slot
 
     def _evict_slot_unlocked(mut self, slot: Int):
-        ref lib = self._backend.lib()
         self._unlink_unlocked(slot)
-        if case .some(sess) = self._nodes[slot].session:
-            lib.ssl_session_free(sess)
-        self._nodes[slot].session = None
+        self._nodes[slot].der.clear()
         var k = self._nodes[slot].key
         self._nodes[slot].key = String()
         self._nodes[slot].expires_at_ns = 0
@@ -151,12 +198,9 @@ struct SessionCacheState(Deinitable, not Movable):
                 break
 
     def _clear_unlocked(mut self):
-        ref lib = self._backend.lib()
         for i in range(len(self._nodes)):
             if self._nodes[i].alive:
-                if case .some(sess) = self._nodes[i].session:
-                    lib.ssl_session_free(sess)
-                self._nodes[i].session = None
+                self._nodes[i].der.clear()
                 self._nodes[i].key = String()
                 self._nodes[i].alive = False
                 self._nodes[i].prev = -1
@@ -175,15 +219,21 @@ struct SessionCacheState(Deinitable, not Movable):
     def put_raw(
         mut self, key: StringSpan, sess: Opaque, now_ns: UInt64
     ) -> Bool:
-        """Inserts `sess` taking ownership of OpenSSL's reference (`return 1` in `new_session_cb`).
+        """Serializes `sess` into DER bytes and takes ownership of OpenSSL's reference.
 
-        Returns `False` if the cache is disabled (`max_entries == 0` or `ttl == 0`);
-        in that case the caller MUST NOT keep `sess` and should return `0` from
-        `new_session_cb` so OpenSSL frees it.
+        Storing DER bytes instead of raw `SSL_SESSION*` guarantees every resumed
+        connection receives an isolated `SSL_SESSION*` (eliminating cross-thread
+        `SSL_SESSION`/`peer_chain` mutation and refcount races in OpenSSL 3.x).
+        Returns `False` if the cache is disabled (`max_entries == 0` or `ttl == 0`)
+        or serialization fails; in that case the caller retains ownership of `sess`.
         """
         var max_entries = self._config.max_entries
         var ttl_ns = self._config.ttl.as_ns()
         if max_entries <= 0 or ttl_ns == 0:
+            return False
+
+        ref lib = self._backend.lib()
+        guard case .some(var der) = _serialize_ssl_session(lib, sess) else:
             return False
 
         var shared = self._is_shared()
@@ -197,15 +247,13 @@ struct SessionCacheState(Deinitable, not Movable):
         var key_str = String(key)
         var existing = self._index.get(key_str)
         if case .some(slot) = existing:
-            ref lib = self._backend.lib()
-            if case .some(old_sess) = self._nodes[slot].session:
-                lib.ssl_session_free(old_sess)
-            self._nodes[slot].session = Optional(sess)
+            self._nodes[slot].der = der^
             self._nodes[slot].expires_at_ns = expires
             self._unlink_unlocked(slot)
             self._push_front_unlocked(slot)
             if shared:
                 self._lock.unlock()
+            lib.ssl_session_free(sess)
             return True
 
         if self._count >= max_entries:
@@ -221,7 +269,7 @@ struct SessionCacheState(Deinitable, not Movable):
             self._nodes.append(_CacheNode())
 
         self._nodes[slot].key = key_str
-        self._nodes[slot].session = Optional(sess)
+        self._nodes[slot].der = der^
         self._nodes[slot].expires_at_ns = expires
         self._nodes[slot].alive = True
         self._push_front_unlocked(slot)
@@ -230,10 +278,11 @@ struct SessionCacheState(Deinitable, not Movable):
 
         if shared:
             self._lock.unlock()
+        lib.ssl_session_free(sess)
         return True
 
     def get(mut self, key: StringSpan, now_ns: UInt64) -> Optional[Opaque]:
-        """Looks up a non-expired `SSL_SESSION*`, promoting to MRU and calling `SSL_SESSION_up_ref`.
+        """Looks up a non-expired entry, promotes to MRU, and returns a fresh `SSL_SESSION*`.
         """
         if self._config.max_entries <= 0 or self._config.ttl.as_ns() == 0:
             return None
@@ -255,7 +304,7 @@ struct SessionCacheState(Deinitable, not Movable):
                 self._lock.unlock()
             return None
 
-        guard case .some(var sess) = self._nodes[slot].session else:
+        if len(self._nodes[slot].der) == 0:
             self._evict_slot_unlocked(slot)
             if shared:
                 self._lock.unlock()
@@ -263,18 +312,13 @@ struct SessionCacheState(Deinitable, not Movable):
 
         self._unlink_unlocked(slot)
         self._push_front_unlocked(slot)
-
-        ref lib = self._backend.lib()
-        if lib.ssl_session_up_ref(sess) != 1:
-            _ = lib.drain_errors()
-            self._evict_slot_unlocked(slot)
-            if shared:
-                self._lock.unlock()
-            return None
+        var der = self._nodes[slot].der.copy()
 
         if shared:
             self._lock.unlock()
-        return Optional(sess)
+
+        ref lib = self._backend.lib()
+        return _deserialize_ssl_session(lib, der)
 
     def clear(mut self):
         var shared = self._is_shared()
