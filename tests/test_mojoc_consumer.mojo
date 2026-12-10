@@ -167,7 +167,7 @@ def test_consumer_sim_proactor_tls_and_split() raises:
                     var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
                 ) raises:
                     var st = lptr[].accept(io2)
-                    var rh, wh = st^.into_split()
+                    var rh, wh = st^.into_split(io2)
                     var buf = Array[UInt8, 32](fill=UInt8(0))
                     read_exact(rh, io2, Span(buf)[0:11])
                     wh.write_all(io2, Span(buf)[0:11])

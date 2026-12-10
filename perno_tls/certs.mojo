@@ -3,7 +3,7 @@
 from std.ffi import c_int, c_long, c_size_t
 from std.memory import MutPointer, Pointer
 
-from perno.core.traits import Send, Sync
+from perno.spi import Send, Sync
 from perno_tls.backend.`trait` import EvpPkeyHandle, X509Handle
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.error import TlsError

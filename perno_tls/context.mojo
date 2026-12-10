@@ -16,8 +16,8 @@ from std.os import getenv, listdir
 from std.os.path import exists, isdir
 from std.sys import align_of
 
-from perno.core.traits import Send, Sync
-from perno.sys.arch import cpu_relax
+from perno import SockAddr
+from perno.spi import Send, SpinLock, Sync, cpu_relax
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.certs import (
     CertKeyPair,
@@ -266,100 +266,6 @@ struct ClientSslExData(Deinitable, Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-def _is_ipv4_literal(bytes: Span[UInt8, _]) -> Bool:
-    var n = len(bytes)
-    if n < 7 or n > 15:
-        return False
-    var octets = 0
-    var cur = 0
-    var digits = 0
-    for i in range(n):
-        var b = bytes[i]
-        if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-            if digits == 1 and cur == 0:
-                return False
-            cur = cur * 10 + Int(b - UInt8(ord("0")))
-            digits += 1
-            if cur > 255 or digits > 3:
-                return False
-        elif b == UInt8(ord(".")):
-            if digits == 0 or octets >= 3:
-                return False
-            octets += 1
-            cur = 0
-            digits = 0
-        else:
-            return False
-    return digits > 0 and octets == 3
-
-
-def _is_hex_digit(b: UInt8) -> Bool:
-    return (
-        (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
-        or (b >= UInt8(ord("a")) and b <= UInt8(ord("f")))
-        or (b >= UInt8(ord("A")) and b <= UInt8(ord("F")))
-    )
-
-
-def _is_ipv6_literal(bytes: Span[UInt8, _]) -> Bool:
-    var n = len(bytes)
-    if n < 2 or n > 45:
-        return False
-    var colons = 0
-    var double_colons = 0
-    var groups = 0
-    var i = 0
-    if bytes[0] == UInt8(ord(":")):
-        if n < 2 or bytes[1] != UInt8(ord(":")):
-            return False
-        double_colons = 1
-        colons = 2
-        i = 2
-    while i < n:
-        var has_dot = False
-        var scan = i
-        while scan < n and bytes[scan] != UInt8(ord(":")):
-            if bytes[scan] == UInt8(ord(".")):
-                has_dot = True
-                break
-            scan += 1
-        if has_dot:
-            var tail = bytes[i:n]
-            if not _is_ipv4_literal(tail):
-                return False
-            groups += 2
-            break
-        var digits = 0
-        while i < n and _is_hex_digit(bytes[i]):
-            digits += 1
-            if digits > 4:
-                return False
-            i += 1
-        if digits == 0:
-            return False
-        groups += 1
-        if i < n:
-            if bytes[i] != UInt8(ord(":")):
-                return False
-            colons += 1
-            i += 1
-            if i == n:
-                return False
-            if bytes[i] == UInt8(ord(":")):
-                if double_colons > 0:
-                    return False
-                double_colons = 1
-                colons += 1
-                i += 1
-                if i < n and bytes[i] == UInt8(ord(":")):
-                    return False
-    if colons < 2:
-        return False
-    if double_colons > 0:
-        return groups < 8
-    return groups == 8
-
-
 def normalize_hostname_or_ip(server_name: StringSpan) -> Tuple[String, Bool]:
     """Strips optional `[...]` on IPv6 literals and classifies IP literal vs DNS name.
     """
@@ -367,9 +273,9 @@ def normalize_hostname_or_ip(server_name: StringSpan) -> Tuple[String, Bool]:
     var n = len(b)
     if n >= 2 and b[0] == UInt8(ord("[")) and b[n - 1] == UInt8(ord("]")):
         var inner = b[1 : n - 1]
-        if _is_ipv6_literal(inner):
+        if SockAddr.is_ipv6_literal(inner):
             return (String(StringSpan(unsafe_from_utf8=inner)), True)
-    if _is_ipv4_literal(b) or _is_ipv6_literal(b):
+    if SockAddr.is_ip_literal(b):
         return (String(server_name), True)
     return (String(server_name), False)
 
@@ -1333,29 +1239,6 @@ struct AcceptorSnapshotGuard(Copyable, Deinitable, Movable, Send):
         return self._box[].snapshot.wait_for_peer_close_notify
 
 
-struct _ReloadSpinLock(Defaultable, not Movable):
-    var _locked: Atomic[UInt8]
-
-    @inline(.always)
-    def __init__(out self):
-        self._locked = Atomic[UInt8](UInt8(0))
-
-    @inline(.always)
-    def lock(mut self):
-        while True:
-            var expected: UInt8 = 0
-            if self._locked.compare_exchange[
-                success_ordering=.acquire, failure_ordering=.relaxed
-            ](expected, UInt8(1)):
-                return
-            while self._locked.load[ordering=.relaxed]() != 0:
-                cpu_relax()
-
-    @inline(.always)
-    def unlock(mut self):
-        self._locked.store[ordering=.release](UInt8(0))
-
-
 struct ServerSnapshotController(Deinitable, not Movable, Sync):
     """Wait-free reader / atomic writer controller backing `TlsAcceptor`.
 
@@ -1368,7 +1251,7 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
     var _ticket_ring: Optional[TicketKeyRing]
     var _current: Atomic[UInt64]
     var _acquiring: Atomic[UInt64]
-    var _reload_lock: _ReloadSpinLock
+    var _reload_lock: SpinLock
     var _config_gen: UInt64
     var _ticket_gen: UInt64
 
@@ -1388,7 +1271,7 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
         self._ticket_ring = ring^
         self._current = Atomic[UInt64](UInt64(Int(box)))
         self._acquiring = Atomic[UInt64](UInt64(0))
-        self._reload_lock = _ReloadSpinLock()
+        self._reload_lock = SpinLock()
         self._config_gen = UInt64(0)
         self._ticket_gen = UInt64(0)
 

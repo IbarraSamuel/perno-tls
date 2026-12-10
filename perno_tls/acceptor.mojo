@@ -10,15 +10,12 @@ from std.memory import (
     dealloc,
 )
 
-from perno.core.duration import Duration
-from perno.core.stop import StopToken
-from perno.core.traits import Send, Sync
-from perno.io.stream import AsyncRead, AsyncWrite
-from perno.io.traits import Io
+from perno import Duration, StopToken
+from perno.spi import AsyncRead, AsyncWrite, Io, Send, SpinLock, Sync
 from perno_tls._compat import forget_deinit
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.config import TlsServerConfig
-from perno_tls.context import ServerSnapshotController, _ReloadSpinLock
+from perno_tls.context import ServerSnapshotController
 from perno_tls.error import TlsError
 from perno_tls.session import TlsSession
 from perno_tls.stream import TlsStream, _abort_underlying_stream
@@ -51,8 +48,8 @@ def _alloc_acceptor_box(
     def _init_zero() -> Atomic[UInt64]:
         return Atomic[UInt64](UInt64(0))
 
-    def _init_lock() -> _ReloadSpinLock:
-        return _ReloadSpinLock()
+    def _init_lock() -> SpinLock:
+        return SpinLock()
 
     Pointer(to=ptr[].refs).unsafe_write(init_with=_init_one)
     var ctrl = Pointer(to=ptr[].controller)

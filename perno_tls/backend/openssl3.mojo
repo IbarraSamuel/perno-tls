@@ -12,7 +12,7 @@ from std.memory import (
 )
 from std.sys import align_of
 
-from perno.sys.arch import cpu_relax
+from perno.spi import cpu_relax
 from perno_tls.backend.`trait` import (
     BioHandle,
     TlsBackend,

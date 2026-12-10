@@ -10,13 +10,8 @@ from std.memory import (
     dealloc,
 )
 
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.core.traits import Send, Sync
-from perno.io.stream import AsyncRead, AsyncWrite
-from perno.io.tcp import SockAddr, TcpStream
-from perno.io.traits import Io
+from perno import Duration, IoError, SockAddr, StopToken, TcpStream
+from perno.spi import AsyncRead, AsyncWrite, Io, Send, Sync
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.config import SessionCacheMode, TlsClientConfig
 from perno_tls.context import ClientSslCtxOwner
@@ -244,14 +239,34 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
         stop_token: StopToken = StopToken(),
     ) raises TlsError -> TlsStream[TcpStream]:
         """Connects a `TcpStream` to `addr` and completes the client TLS handshake.
+
+        Shares a single overall `timeout` deadline and cooperative `stop_token`
+        across both TCP connect and the TLS handshake.
         """
         if stop_token.stop_requested():
             raise TlsError.from_io_error(IoError.STOPPED)
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(dur) = timeout:
+            var now = io.io_now_ns()
+            var dl = now + dur.as_ns()
+            if dl < now:
+                dl = UInt64.max
+            deadline_ns = Optional(dl)
         var tcp: TcpStream
         try:
-            tcp = TcpStream.connect(io, addr)
+            tcp = TcpStream.connect_with(io, addr, timeout, stop_token)
         except err:
             raise TlsError.from_io_error(err)
+        var rem_timeout: Optional[Duration] = None
+        if case .some(dl) = deadline_ns:
+            var now = io.io_now_ns()
+            if now >= dl:
+                try:
+                    tcp^.close(io)
+                except:
+                    pass
+                raise TlsError.from_io_error(IoError.TIMED_OUT)
+            rem_timeout = Optional(Duration.from_ns(dl - now))
         return self.connect(
-            io, tcp^, server_name, addr.port(), timeout, stop_token
+            io, tcp^, server_name, addr.port(), rem_timeout, stop_token
         )

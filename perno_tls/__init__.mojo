@@ -15,6 +15,7 @@
 - **Internal (`perno_tls._compat`)**: Isolated Mojo nightly compatibility shims.
 """
 
+from perno.spi import SplittableStream
 from perno_tls._compat import PERNO_TLS_VERSION
 from perno_tls.acceptor import TlsAcceptor
 from perno_tls.certs import (
@@ -59,7 +60,6 @@ from perno_tls.stream import (
     ClosingTlsReadHalf,
     ClosingTlsStream,
     ClosingTlsWriteHalf,
-    SplittableStream,
     TlsReadHalf,
     TlsStream,
     TlsStreamHandle,

@@ -2,6 +2,7 @@
 
 from std.atomic import Atomic
 from std.collections import Array
+from std.ffi import c_int, c_size_t, external_call
 from std.memory import (
     Layout,
     MaybeUninit,
@@ -12,51 +13,30 @@ from std.memory import (
     dealloc,
     unsafe_memcpy,
 )
-from std.reflection import reflect
+from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 
+from perno import Duration, IoError, SockAddr, StopToken, TcpStream
 from perno.bytes import BufChain
-from perno.core.combinators import WithStopToken, WithTimeout
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.fiber.executor import FiberIo
-from perno.io.stream import AsyncRead, AsyncWrite
-from perno.io.tcp import (
+from perno.spi import (
+    AsyncClose,
+    AsyncRead,
+    AsyncWrite,
+    AsyncWriteVectored,
+    Io,
+    LocalMutex,
+    LocalMutexGuard,
     OwnedReadHalf,
     OwnedWriteHalf,
-    RecvTimeoutSender,
-    SendTimeoutSender,
-    SockAddr,
-    TcpStream,
+    SlabAllocator,
+    SplittableStream,
+    WithStopToken,
+    WithTimeout,
+    iovec,
 )
-from perno.io.traits import Io, ProactorIo
-from perno.proactor.linux_epoll import EpollProactor
-from perno.proactor.linux_uring import IoUringProactor
-from perno.proactor.macos_kqueue import KqueueProactor
-from perno.proactor.noop import NoopProactor
-from perno.proactor.sim import SimProactor
-from perno.sync.primitives import LocalMutex, LocalMutexGuard
-from perno.sys.socket import iovec
 from perno_tls._compat import downcast, forget_deinit, rebind_var
 from perno_tls.config import TlsVersion
 from perno_tls.error import TlsError, TlsErrorContext, TlsLastError
 from perno_tls.session import TlsConnectionInfo, TlsSession, _tls_wall_now_secs
-
-
-# ===-----------------------------------------------------------------------===#
-# SplittableStream Trait
-# ===-----------------------------------------------------------------------===#
-
-
-trait SplittableStream(AsyncRead, AsyncWrite, Movable):
-    """Stream type that can be split into independent owned read/write halves.
-    """
-
-    comptime ReadHalf: AsyncRead & Movable
-    comptime WriteHalf: AsyncWrite & Movable
-
-    def into_split(deinit self) -> Tuple[Self.ReadHalf, Self.WriteHalf]:
-        ...
 
 
 # ===-----------------------------------------------------------------------===#
@@ -75,12 +55,8 @@ def _drop_mov[T: Movable](var val: T):
 def _close_underlying_stream[
     S: AsyncRead & AsyncWrite & Movable, I: Io
 ](var stream: S, mut io: I) raises IoError:
-    comptime if S == TcpStream:
-        rebind_var[TcpStream](stream^).close(io)
-    elif S == OwnedReadHalf:
-        rebind_var[OwnedReadHalf](stream^).close(io)
-    elif S == OwnedWriteHalf:
-        rebind_var[OwnedWriteHalf](stream^).close(io)
+    comptime if conforms_to(S, AsyncClose):
+        rebind_var[downcast[S, AsyncClose]](stream^).close(io)
     else:
         var s = stream^
         try:
@@ -103,8 +79,8 @@ def _abort_underlying_stream[
 def _close_read_half[
     R: AsyncRead & Movable, I: Io
 ](var half: R, mut io: I) raises IoError:
-    comptime if R == OwnedReadHalf:
-        rebind_var[OwnedReadHalf](half^).close(io)
+    comptime if conforms_to(R, AsyncClose):
+        rebind_var[downcast[R, AsyncClose]](half^).close(io)
     else:
         _drop_mov(half^)
 
@@ -112,8 +88,8 @@ def _close_read_half[
 def _close_write_half[
     W: AsyncWrite & Movable, I: Io
 ](var half: W, mut io: I) raises IoError:
-    comptime if W == OwnedWriteHalf:
-        rebind_var[OwnedWriteHalf](half^).close(io)
+    comptime if conforms_to(W, AsyncClose):
+        rebind_var[downcast[W, AsyncClose]](half^).close(io)
     else:
         var w = half^
         try:
@@ -149,154 +125,6 @@ def _remaining_ns[
     return Optional(dl - now)
 
 
-def _recv_timeout_stoppable_fd[
-    I: Io
-](
-    mut io: I,
-    fd: Int32,
-    buf: Span[mut=True, UInt8, _],
-    rem_ns: UInt64,
-    stop_token: StopToken,
-) raises IoError -> Int:
-    var bptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    var blen = len(buf)
-    comptime if I == FiberIo[SimProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[SimProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[SimProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[KqueueProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[KqueueProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[KqueueProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[IoUringProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[IoUringProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[IoUringProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[EpollProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[EpollProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[EpollProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[NoopProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[NoopProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[NoopProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif reflect[I].base_name() == "ProactorIo":
-        if io.io_is_simulated():
-            var pio = Pointer(to=io).unsafe_bitcast[
-                ProactorIo[origin=MutUntrackedOrigin, P=SimProactor]
-            ]()
-            return pio[].async_op(
-                WithStopToken(
-                    RecvTimeoutSender[SimProactor](
-                        pio[].proactor_ptr(), fd, bptr, blen, rem_ns
-                    ),
-                    stop_token,
-                )
-            )
-        if stop_token.stop_requested():
-            raise IoError.STOPPED
-        return io.io_recv_timeout(fd, bptr, blen, rem_ns)
-    else:
-        if stop_token.stop_requested():
-            raise IoError.STOPPED
-        return io.io_recv_timeout(fd, bptr, blen, rem_ns)
-
-
-def _send_timeout_stoppable_fd[
-    I: Io
-](
-    mut io: I,
-    fd: Int32,
-    data: Span[UInt8, _],
-    rem_ns: UInt64,
-    stop_token: StopToken,
-) raises IoError -> Int:
-    var bptr = (
-        data.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
-    )
-    var blen = len(data)
-    comptime if I == FiberIo[SimProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[SimProactor]]()
-        return fio[].async_op_stoppable(
-            SendTimeoutSender[SimProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[KqueueProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[KqueueProactor]]()
-        return fio[].async_op_stoppable(
-            SendTimeoutSender[KqueueProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[IoUringProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[IoUringProactor]]()
-        return fio[].async_op_stoppable(
-            SendTimeoutSender[IoUringProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[EpollProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[EpollProactor]]()
-        return fio[].async_op_stoppable(
-            SendTimeoutSender[EpollProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[NoopProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[NoopProactor]]()
-        return fio[].async_op_stoppable(
-            SendTimeoutSender[NoopProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif reflect[I].base_name() == "ProactorIo":
-        if io.io_is_simulated():
-            var pio = Pointer(to=io).unsafe_bitcast[
-                ProactorIo[origin=MutUntrackedOrigin, P=SimProactor]
-            ]()
-            return pio[].async_op(
-                WithStopToken(
-                    SendTimeoutSender[SimProactor](
-                        pio[].proactor_ptr(), fd, bptr, blen, rem_ns
-                    ),
-                    stop_token,
-                )
-            )
-        if stop_token.stop_requested():
-            raise IoError.STOPPED
-        return io.io_send_timeout(fd, bptr, blen, rem_ns)
-    else:
-        if stop_token.stop_requested():
-            raise IoError.STOPPED
-        return io.io_send_timeout(fd, bptr, blen, rem_ns)
-
-
 @inline(.always)
 def _read_with_ctrl[
     S: AsyncRead & Movable, I: Io
@@ -310,30 +138,21 @@ def _read_with_ctrl[
     if stop_token.stop_requested():
         raise IoError.STOPPED
     var rem_opt = _remaining_ns(io, deadline_ns)
-    var has_stop = stop_token.stop_possible()
-    comptime if S == TcpStream or S == OwnedReadHalf:
-        var fd: Int32
-        comptime if S == TcpStream:
-            fd = Pointer(to=stream).unsafe_bitcast[TcpStream]()[].fd
-        else:
-            fd = Pointer(to=stream).unsafe_bitcast[OwnedReadHalf]()[].fd
-        if case .some(rem) = rem_opt:
-            if has_stop:
-                return _recv_timeout_stoppable_fd(io, fd, buf, rem, stop_token)
-            return io.io_recv_timeout(
-                fd,
-                buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
-                len(buf),
-                rem,
-            )
-        if has_stop:
-            return io.io_recv_stoppable(
-                fd,
-                buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
-                len(buf),
-                stop_token,
-            )
-        return stream.read(io, buf)
+    var timeout_opt: Optional[Duration] = None
+    if case .some(rem) = rem_opt:
+        timeout_opt = Optional(Duration.from_ns(rem))
+    comptime if S == TcpStream:
+        return (
+            Pointer(to=stream)
+            .unsafe_bitcast[TcpStream]()[]
+            .read_with(io, buf, timeout_opt, stop_token)
+        )
+    elif S == OwnedReadHalf:
+        return (
+            Pointer(to=stream)
+            .unsafe_bitcast[OwnedReadHalf]()[]
+            .read_with(io, buf, timeout_opt, stop_token)
+        )
     else:
         return stream.read(io, buf)
 
@@ -351,36 +170,80 @@ def _write_with_ctrl[
     if stop_token.stop_requested():
         raise IoError.STOPPED
     var rem_opt = _remaining_ns(io, deadline_ns)
-    var has_stop = stop_token.stop_possible()
-    comptime if S == TcpStream or S == OwnedWriteHalf:
-        var fd: Int32
-        comptime if S == TcpStream:
-            fd = Pointer(to=stream).unsafe_bitcast[TcpStream]()[].fd
-        else:
-            fd = Pointer(to=stream).unsafe_bitcast[OwnedWriteHalf]()[].fd
-        if case .some(rem) = rem_opt:
-            if has_stop:
-                return _send_timeout_stoppable_fd(io, fd, data, rem, stop_token)
-            return io.io_send_timeout(
-                fd,
-                data.unsafe_ptr()
-                .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin](),
-                len(data),
-                rem,
-            )
-        if has_stop:
-            return io.io_send_stoppable(
-                fd,
-                data.unsafe_ptr()
-                .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin](),
-                len(data),
-                stop_token,
-            )
-        return stream.write(io, data)
+    var timeout_opt: Optional[Duration] = None
+    if case .some(rem) = rem_opt:
+        timeout_opt = Optional(Duration.from_ns(rem))
+    comptime if S == TcpStream:
+        return (
+            Pointer(to=stream)
+            .unsafe_bitcast[TcpStream]()[]
+            .write_with(io, data, timeout_opt, stop_token)
+        )
+    elif S == OwnedWriteHalf:
+        return (
+            Pointer(to=stream)
+            .unsafe_bitcast[OwnedWriteHalf]()[]
+            .write_with(io, data, timeout_opt, stop_token)
+        )
     else:
         return stream.write(io, data)
+
+
+@inline(.always)
+def _writev2_with_ctrl[
+    S: AsyncWrite & Movable, I: Io
+](
+    mut stream: S,
+    mut io: I,
+    s1: Span[UInt8, _],
+    s2: Span[UInt8, _],
+    deadline_ns: Optional[UInt64],
+    stop_token: StopToken,
+) raises IoError -> Int:
+    """Sends two discontiguous BIO ring wraparound slices in a single 2-iovec `writev`.
+    """
+    if stop_token.stop_requested():
+        raise IoError.STOPPED
+    var rem_opt = _remaining_ns(io, deadline_ns)
+    var timeout_opt: Optional[Duration] = None
+    if case .some(rem) = rem_opt:
+        timeout_opt = Optional(Duration.from_ns(rem))
+    var fd: Int32
+    comptime if S == TcpStream:
+        fd = Pointer(to=stream).unsafe_bitcast[TcpStream]()[].fd
+    elif S == OwnedWriteHalf:
+        fd = Pointer(to=stream).unsafe_bitcast[OwnedWriteHalf]()[].fd
+    else:
+        return _write_with_ctrl(stream, io, s1, deadline_ns, stop_token)
+    var iovs = Array[iovec, 2](fill=iovec())
+    var p1 = (
+        s1.unsafe_ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var p2 = (
+        s2.unsafe_ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    iovs[0] = iovec(Optional(p1), c_size_t(len(s1)))
+    iovs[1] = iovec(Optional(p2), c_size_t(len(s2)))
+    var iov_imm = (
+        iovs.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](iov_imm)
+    var n = io.io_writev_with(fd, iov_imm, 2, timeout_opt, stop_token)
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](iov_imm)
+    deinit(iovs^)
+    return n
 
 
 @inline(.always)
@@ -417,13 +280,16 @@ def _lock_split_mutex[
 
 
 struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
+    AsyncClose,
     AsyncRead,
     AsyncWrite,
+    AsyncWriteVectored,
     Deinitable where conforms_to(S, Deinitable) else (
         "Use `with tls^.closing(io) as s:` or `.close(io)` / `.abort(io)` on a"
         " `TlsStream` wrapping a linear transport"
     ),
     Movable,
+    SplittableStream where conforms_to(S, SplittableStream),
 ):
     """Layer-1 FiberIo TLS 1.2/1.3 stream wrapping any `AsyncRead & AsyncWrite` transport.
 
@@ -431,6 +297,14 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
     compact with zero hot-path heap allocations (`alloc_spy == 0` in steady state).
     """
 
+    comptime ReadHalf = TlsReadHalf[
+        downcast[Self.S, SplittableStream].ReadHalf,
+        downcast[Self.S, SplittableStream].WriteHalf,
+    ]
+    comptime WriteHalf = TlsWriteHalf[
+        downcast[Self.S, SplittableStream].ReadHalf,
+        downcast[Self.S, SplittableStream].WriteHalf,
+    ]
     comptime DEFAULT_CLOSE_NOTIFY_TIMEOUT: Duration = Duration.secs(5)
     comptime _WRITE_CHAIN_COALESCE_SIZE: Int = 16_384
 
@@ -577,19 +451,97 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
         stop_token: StopToken = StopToken(),
         poison_on_any_err: Bool = False,
     ) raises IoError -> Int:
-        """Drains `net_bio` ciphertext to `self.stream` across `BIO_nread0` wraparound.
+        """Drains `net_bio` ciphertext to `self.stream`, sending ring wraparounds in a single 2-iovec `writev`.
         """
         if self._flushing:
             return 0
         self._flushing = True
         var total_sent = 0
+        var precommitted = False
         try:
-            while self.session.net_pending() > 0:
-                var chunk = self.session.net_read_view()
-                if len(chunk) == 0:
+            while True:
+                var pending = self.session.net_pending()
+                if pending <= 0:
                     break
-                var off = 0
+                var chunk = self.session.net_read_view()
                 var chunk_len = len(chunk)
+                if chunk_len == 0:
+                    break
+                comptime if Self.S == TcpStream:
+                    if chunk_len < pending and poison_on_any_err:
+                        # BIO ring wraparound: pre-commit first half (safe because no
+                        # SSL_write/SSL_read runs during _flush_wbio) and flush both halves
+                        # in one 2-iovec writev syscall.
+                        self.session.net_read_commit(chunk_len)
+                        precommitted = True
+                        var chunk2 = self.session.net_read_view()
+                        var chunk2_len = len(chunk2)
+                        var off1 = 0
+                        var off2 = 0
+                        while off1 < chunk_len:
+                            var sub1 = chunk.unsafe_subspan(
+                                offset=off1, length=chunk_len - off1
+                            )
+                            var n: Int
+                            if chunk2_len > 0:
+                                n = _writev2_with_ctrl(
+                                    self.stream,
+                                    io,
+                                    sub1,
+                                    chunk2,
+                                    deadline_ns,
+                                    stop_token,
+                                )
+                            else:
+                                n = _write_with_ctrl(
+                                    self.stream,
+                                    io,
+                                    sub1,
+                                    deadline_ns,
+                                    stop_token,
+                                )
+                            if n <= 0:
+                                self.session.poisoned = True
+                                self.session.last_write_err.set(
+                                    TlsError.from_io_error(IoError.EOF)
+                                )
+                                self.session._last_dir_is_write = True
+                                self._flushing = False
+                                raise IoError.EOF
+                            total_sent += n
+                            var rem1 = chunk_len - off1
+                            if n <= rem1:
+                                off1 += n
+                            else:
+                                var n2 = n - rem1
+                                off1 = chunk_len
+                                self.session.net_read_commit(n2)
+                                off2 = n2
+                        precommitted = False
+                        while off2 < chunk2_len:
+                            var sub2 = chunk2.unsafe_subspan(
+                                offset=off2, length=chunk2_len - off2
+                            )
+                            var n = _write_with_ctrl(
+                                self.stream,
+                                io,
+                                sub2,
+                                deadline_ns,
+                                stop_token,
+                            )
+                            if n <= 0:
+                                self.session.poisoned = True
+                                self.session.last_write_err.set(
+                                    TlsError.from_io_error(IoError.EOF)
+                                )
+                                self.session._last_dir_is_write = True
+                                self._flushing = False
+                                raise IoError.EOF
+                            self.session.net_read_commit(n)
+                            off2 += n
+                            total_sent += n
+                        continue
+                var off = 0
                 while off < chunk_len:
                     var sub = chunk.unsafe_subspan(
                         offset=off, length=chunk_len - off
@@ -612,7 +564,7 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
             self._flushing = False
             return total_sent
         except err:
-            if total_sent > 0 or poison_on_any_err:
+            if total_sent > 0 or poison_on_any_err or precommitted:
                 self.session.poisoned = True
             self.session.last_write_err.set(TlsError.from_io_error(err))
             self.session._last_dir_is_write = True
@@ -656,6 +608,8 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 )
                 raise TlsError.from_io_error(IoError.STOPPED)
 
+            if self.session.has_session_cache():
+                self.session.refresh_cache_clock(io.io_now_ns())
             var step = self.session.handshake_step()
 
             if self.session.net_pending() > 0:
@@ -766,6 +720,8 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 self.session._last_dir_is_write = False
                 raise IoError.STOPPED
 
+            if self.session.has_session_cache():
+                self.session.refresh_cache_clock(io.io_now_ns())
             var step = self.session.read_plaintext(buf)
             var pending = self.session.net_pending()
 
@@ -1053,7 +1009,25 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                     self.session.poisoned = True
                 raise step.error().to_io_error()
 
+    @inline(.always)
     def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        return self.write_chain_with(io, chain, None, StopToken())
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self.write_chain_with(io, chain, timeout, stop_token)
+
+    def write_chain_with[
         I: Io
     ](
         mut self,
@@ -1233,6 +1207,159 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 raise err
         return total_written
 
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        """Coalesces up to 16 KiB from `iovs` into a single `SSL_write` record (zero heap allocs).
+        """
+        var n_iovs = len(iovs)
+        if n_iovs == 0:
+            return 0
+        var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
+            uninitialized=True
+        )
+        var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var stage_len = 0
+        var first_idx = -1
+        for i in range(n_iovs):
+            var seg_len = Int(iovs[i].iov_len)
+            if seg_len <= 0:
+                continue
+            guard case .some(base) = iovs[i].iov_base else:
+                continue
+            var seg_ptr = (
+                base.unsafe_bitcast[UInt8]()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            if stage_len == 0 and first_idx < 0:
+                first_idx = i
+                if (
+                    seg_len >= Self._WRITE_CHAIN_COALESCE_SIZE
+                    or i == n_iovs - 1
+                ):
+                    return self.write(
+                        io,
+                        Span[UInt8, ImmUntrackedOrigin](
+                            unsafe_ptr=seg_ptr, length=seg_len
+                        ),
+                    )
+            var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
+            var to_copy = seg_len if seg_len <= space else space
+            unsafe_memcpy(
+                dest=stage_ptr.unsafe_offset(stage_len),
+                src=seg_ptr,
+                count=to_copy,
+            )
+            stage_len += to_copy
+            if stage_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
+                break
+        if stage_len == 0:
+            return 0
+        return self.write(
+            io,
+            Span[UInt8, ImmUntrackedOrigin](
+                unsafe_ptr=stage_ptr.as_imm(), length=stage_len
+            ),
+        )
+
+    def probe_idle_healthy[
+        I: Io
+    ](mut self, mut io: I) -> Bool where Self.S == TcpStream:
+        """Non-blocking idle keep-alive health probe built on `io.io_try_recv`.
+
+        Works identically on live OS proactors and `SimProactor` DST with zero
+        heap allocations and zero `poll()`/sleep hacks:
+        - Returns `True` if the connection is still open and idle.
+        - Silently absorbs TLS 1.3 post-handshake `NewSessionTicket` and
+          `KeyUpdate` records (refreshing `SessionCache` TTL clock).
+        - Returns `False` on peer EOF, TCP RST, TLS `close_notify`/alert,
+          poisoned/closed stream, or unsolicited application bytes.
+        """
+        if (
+            self._closed
+            or self.session.poisoned
+            or not self.session.handshake_done
+            or self.session.read_eof
+            or self.session.write_shutdown
+        ):
+            return False
+        var fd = self.fd()
+        if fd < 0:
+            return False
+        if self.session.has_session_cache():
+            self.session.refresh_cache_clock(io.io_now_ns())
+
+        var flush_deadline = _compute_deadline_ns(
+            io,
+            self.io_timeout if self.io_timeout else Optional(Duration.secs(1)),
+        )
+        var probe_byte = Array[UInt8, 1](fill=UInt8(0))
+        for _ in range(16):
+            var step = self.session.read_plaintext(Span(probe_byte))
+            var pending = self.session.net_pending()
+            if step.is_error():
+                if pending > 0:
+                    try:
+                        _ = self._flush_wbio(io, flush_deadline, StopToken())
+                    except:
+                        pass
+                return False
+            if pending > 0 or step.is_want_write():
+                try:
+                    _ = self._flush_wbio(io, flush_deadline, StopToken())
+                except:
+                    return False
+            if step.is_bytes():
+                return False
+            if step.is_eof():
+                return False
+            if step.is_want_write():
+                continue
+            if step.is_want_read():
+                var wview = self.session.net_write_view()
+                if len(wview) == 0:
+                    return False
+                var n: Int
+                try:
+                    n = io.io_try_recv(
+                        fd,
+                        wview.unsafe_ptr().unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ](),
+                        len(wview),
+                    )
+                except err:
+                    return err == IoError.AGAIN
+                if n > 0:
+                    self.session.net_write_commit(n)
+                    continue
+                _ = self.session.signal_transport_eof()
+                continue
+            return False
+        return False
+
+    def abort_sync(mut self) where Self.S == TcpStream:
+        """Emergency non-`Io` synchronous POSIX-FD teardown for destructor fallbacks.
+
+        Bypasses proactor `io_close(fd)` tracking (`ReadinessAdapter`), so call
+        ONLY in emergency destructors when no `Io` handle exists (e.g., after
+        runtime/pool teardown) and the proactor shard will not reuse the FD.
+        Prefer `.close(io)` or `.abort(io)` whenever an `Io` handle is available.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self.session.poisoned = True
+        self.session.free_now()
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var tcp = Pointer(to=self.stream).unsafe_bitcast[TcpStream]()
+            if not tcp[]._closed and tcp[].fd >= 0:
+                _ = external_call["close", c_int](c_int(tcp[].fd))
+                tcp[]._closed = True
+
     def flush[I: Io](mut self, mut io: I) raises IoError:
         if self._closed:
             raise IoError.BADF
@@ -1278,12 +1405,16 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 raise step.error().to_io_error()
         self.stream.shutdown_write(io)
 
+    @inline(.always)
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        self^.close(io, None)
+
     def close[
         I: Io
     ](
         deinit self,
         mut io: I,
-        close_timeout: Optional[Duration] = None,
+        close_timeout: Optional[Duration],
     ) raises IoError:
         """Sends TLS `close_notify`, optionally awaits peer `close_notify`, and closes `S`.
         """
@@ -1366,35 +1497,9 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
     # Post-Handshake Full-Duplex Split (`into_split`)
     # ===-------------------------------------------------------------------===#
 
-    def into_split(
-        deinit self,
-    ) raises TlsError -> Tuple[
-        TlsReadHalf[OwnedReadHalf, OwnedWriteHalf],
-        TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf],
-    ] where Self.S == TcpStream and not conforms_to(Self.S, SplittableStream):
-        """Splits a post-handshake `TlsStream[TcpStream]` into concurrent read/write halves.
-        """
-        if self._closed:
-            self.session.free_now()
-            _drop_mov(self.stream^)
-            raise TlsError.CLOSED
-        if self.session.poisoned:
-            self.session.free_now()
-            _drop_mov(self.stream^)
-            raise TlsError.POISONED
-        if not self.session.handshake_done:
-            self.session.free_now()
-            _drop_mov(self.stream^)
-            raise TlsError.INVALID_CONFIG
-        var tcp = rebind_var[TcpStream](self.stream^)
-        var r_half, w_half = tcp^.into_split()
-        return _make_tls_split_halves(
-            self.session^, r_half^, w_half^, self.io_timeout
-        )
-
-    def into_split(
-        deinit self,
-    ) raises TlsError -> Tuple[
+    def into_split[
+        I: Io
+    ](deinit self, mut io: I) raises IoError -> Tuple[
         TlsReadHalf[
             downcast[Self.S, SplittableStream].ReadHalf,
             downcast[Self.S, SplittableStream].WriteHalf,
@@ -1403,24 +1508,33 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
             downcast[Self.S, SplittableStream].ReadHalf,
             downcast[Self.S, SplittableStream].WriteHalf,
         ],
-    ] where (conforms_to(Self.S, SplittableStream) and Self.S != TcpStream):
-        """Splits a post-handshake `TlsStream` wrapping a `SplittableStream`."""
+    ] where conforms_to(Self.S, SplittableStream):
+        """Splits a post-handshake `TlsStream[S]` into concurrent read/write halves via shard slab (`alloc_spy == 0`).
+
+        Closes/aborts the underlying stream cleanly before raising on any
+        precondition failure (zero leaked FDs).
+        """
+        comptime R = downcast[Self.S, SplittableStream].ReadHalf
+        comptime W = downcast[Self.S, SplittableStream].WriteHalf
         if self._closed:
-            self.session.free_now()
-            _drop_mov(self.stream^)
-            raise TlsError.CLOSED
+            self^.abort(io)
+            raise IoError.BADF
         if self.session.poisoned:
-            self.session.free_now()
-            _drop_mov(self.stream^)
-            raise TlsError.POISONED
+            self^.abort(io)
+            raise IoError.CONNABORTED
         if not self.session.handshake_done:
-            self.session.free_now()
-            _drop_mov(self.stream^)
-            raise TlsError.INVALID_CONFIG
+            self^.abort(io)
+            raise IoError.INVAL
         var spl = rebind_var[downcast[Self.S, SplittableStream]](self.stream^)
-        var r_half, w_half = spl^.into_split()
+        var r_half: R
+        var w_half: W
+        try:
+            r_half, w_half = spl^.into_split(io)
+        except err:
+            self.session.free_now()
+            raise err
         return _make_tls_split_halves(
-            self.session^, r_half^, w_half^, self.io_timeout
+            io, self.session^, r_half^, w_half^, self.io_timeout
         )
 
 
@@ -1502,6 +1616,18 @@ struct TlsStreamHandle[S: AsyncRead & AsyncWrite & Movable, origin: MutOrigin](
         return self._ptr[].local_addr(io)
 
     @inline(.always)
+    def probe_idle_healthy[
+        I: Io
+    ](self, mut io: I) -> Bool where Self.S == TcpStream:
+        return self._ptr[].probe_idle_healthy(io)
+
+    @inline(.always)
+    def write_vectored[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].write_vectored(io, iovs)
+
+    @inline(.always)
     def read[
         I: Io
     ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
@@ -1559,7 +1685,19 @@ struct TlsStreamHandle[S: AsyncRead & AsyncWrite & Movable, origin: MutOrigin](
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
-        return self._ptr[].write_chain(io, chain, timeout, stop_token)
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def flush[I: Io](self, mut io: I) raises IoError:
@@ -1664,6 +1802,7 @@ struct _TlsSplitCore[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     var _flushing: Bool
     var ssl_write_in_progress: Bool
     var rbio_gen: UInt64
+    var slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -1671,6 +1810,7 @@ struct _TlsSplitCore[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         var read_half: Self.R,
         var write_half: Self.W,
         io_timeout: Optional[Duration],
+        slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]] = None,
     ):
         self.refs = Atomic[UInt8](UInt8(2))
         self.session = session^
@@ -1687,6 +1827,7 @@ struct _TlsSplitCore[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         self._flushing = False
         self.ssl_write_in_progress = False
         self.rbio_gen = UInt64(0)
+        self.slab = slab
 
     def __deinit__(deinit self):
         if self.has_read_half:
@@ -1714,10 +1855,18 @@ def _release_split_core_ref[
 
 
 @inline(.always)
-def _free_tls_split_core[
+def _free_tls_split_core_storage[
     R: AsyncRead & Movable, W: AsyncWrite & Movable
-](ptr: MutPointer[_TlsSplitCore[R, W], MutUntrackedOrigin]):
-    ptr.unsafe_deinit_pointee()
+](
+    ptr: MutPointer[_TlsSplitCore[R, W], MutUntrackedOrigin],
+    slab_opt: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+):
+    comptime if size_of[_TlsSplitCore[R, W]]() <= 4096 and align_of[
+        _TlsSplitCore[R, W]
+    ]() <= 64:
+        if case .some(slab) = slab_opt:
+            slab[].free_typed[_TlsSplitCore[R, W]](ptr)
+            return
     dealloc(
         ThinAllocation[_TlsSplitCore[R, W]](
             unsafe_owned_ptr=ptr
@@ -1725,17 +1874,48 @@ def _free_tls_split_core[
     )
 
 
-def _make_tls_split_halves[
+@inline(.always)
+def _free_tls_split_core[
     R: AsyncRead & Movable, W: AsyncWrite & Movable
+](ptr: MutPointer[_TlsSplitCore[R, W], MutUntrackedOrigin]):
+    var slab_opt = ptr[].slab
+    ptr.unsafe_deinit_pointee()
+    _free_tls_split_core_storage(ptr, slab_opt)
+
+
+def _alloc_tls_split_core[
+    R: AsyncRead & Movable, W: AsyncWrite & Movable, I: Io
+](mut io: I) -> Tuple[
+    MutPointer[_TlsSplitCore[R, W], MutUntrackedOrigin],
+    Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+]:
+    comptime if size_of[_TlsSplitCore[R, W]]() <= 4096 and align_of[
+        _TlsSplitCore[R, W]
+    ]() <= 64:
+        var slab_opt = io.io_shard_slab_ptr()
+        if case .some(slab) = slab_opt:
+            if case .some(blk) = slab[].alloc[_TlsSplitCore[R, W]]():
+                return (blk, slab_opt)
+    var layout = Layout[_TlsSplitCore[R, W]].single()
+    var mem = alloc(layout)
+    return (
+        mem^.into_thin().unsafe_leak(),
+        Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]](None),
+    )
+
+
+def _make_tls_split_halves[
+    R: AsyncRead & Movable, W: AsyncWrite & Movable, I: Io
 ](
+    mut io: I,
     var session: TlsSession,
     var read_half: R,
     var write_half: W,
     io_timeout: Optional[Duration],
 ) -> Tuple[TlsReadHalf[R, W], TlsWriteHalf[R, W]]:
-    var layout = Layout[_TlsSplitCore[R, W]].single()
-    var mem = alloc(layout)
-    var cp = mem^.into_thin().unsafe_leak()
+    var alloc_res = _alloc_tls_split_core[R, W](io)
+    var cp = alloc_res[0]
+    var used_slab = alloc_res[1]
 
     var r_holder = MaybeUninit[R](read_half^)
     var w_holder = MaybeUninit[W](write_half^)
@@ -1771,6 +1951,7 @@ def _make_tls_split_halves[
     cp[]._flushing = False
     cp[].ssl_write_in_progress = False
     cp[].rbio_gen = UInt64(0)
+    Pointer(to=cp[].slab).unsafe_write(used_slab)
 
     return (TlsReadHalf[R, W](Optional(cp)), TlsWriteHalf[R, W](Optional(cp)))
 
@@ -1785,7 +1966,8 @@ def _flush_split_wbio_locked[
     poison_on_any_err: Bool = False,
     discard_if_write_closed: Bool = False,
 ) raises IoError -> Int:
-    """Flushes `wbio -> write_half` while `cp[].write_flush_mutex` is held."""
+    """Flushes `wbio -> write_half` while `cp[].write_flush_mutex` is held (2-iovec `writev` on ring wraparound).
+    """
     if cp[]._flushing:
         return 0
     if cp[].write_closed or not cp[].has_write_half:
@@ -1804,13 +1986,88 @@ def _flush_split_wbio_locked[
 
     cp[]._flushing = True
     var total_sent = 0
+    var precommitted = False
+    var prev_ssl_write_in_prog = cp[].ssl_write_in_progress
     try:
-        while cp[].session.net_pending() > 0:
-            var chunk = cp[].session.net_read_view()
-            if len(chunk) == 0:
+        while True:
+            var pending = cp[].session.net_pending()
+            if pending <= 0:
                 break
-            var off = 0
+            var chunk = cp[].session.net_read_view()
             var chunk_len = len(chunk)
+            if chunk_len == 0:
+                break
+            comptime if W == OwnedWriteHalf:
+                if chunk_len < pending and poison_on_any_err:
+                    # Block concurrent TlsReadHalf SSL_read while precommitted ring
+                    # bytes are in flight via 2-iovec writev so wbio cannot overwrite them.
+                    cp[].ssl_write_in_progress = True
+                    cp[].session.net_read_commit(chunk_len)
+                    precommitted = True
+                    var chunk2 = cp[].session.net_read_view()
+                    var chunk2_len = len(chunk2)
+                    var off1 = 0
+                    var off2 = 0
+                    while off1 < chunk_len:
+                        var sub1 = chunk.unsafe_subspan(
+                            offset=off1, length=chunk_len - off1
+                        )
+                        var n: Int
+                        if chunk2_len > 0:
+                            n = _writev2_with_ctrl(
+                                cp[].write_half.unsafe_ptr()[],
+                                io,
+                                sub1,
+                                chunk2,
+                                deadline_ns,
+                                stop_token,
+                            )
+                        else:
+                            n = _write_with_ctrl(
+                                cp[].write_half.unsafe_ptr()[],
+                                io,
+                                sub1,
+                                deadline_ns,
+                                stop_token,
+                            )
+                        if n <= 0:
+                            cp[].poisoned = True
+                            cp[].session.poisoned = True
+                            cp[].ssl_write_in_progress = prev_ssl_write_in_prog
+                            cp[]._flushing = False
+                            raise IoError.EOF
+                        total_sent += n
+                        var rem1 = chunk_len - off1
+                        if n <= rem1:
+                            off1 += n
+                        else:
+                            var n2 = n - rem1
+                            off1 = chunk_len
+                            cp[].session.net_read_commit(n2)
+                            off2 = n2
+                    precommitted = False
+                    cp[].ssl_write_in_progress = prev_ssl_write_in_prog
+                    while off2 < chunk2_len:
+                        var sub2 = chunk2.unsafe_subspan(
+                            offset=off2, length=chunk2_len - off2
+                        )
+                        var n = _write_with_ctrl(
+                            cp[].write_half.unsafe_ptr()[],
+                            io,
+                            sub2,
+                            deadline_ns,
+                            stop_token,
+                        )
+                        if n <= 0:
+                            cp[].poisoned = True
+                            cp[].session.poisoned = True
+                            cp[]._flushing = False
+                            raise IoError.EOF
+                        cp[].session.net_read_commit(n)
+                        off2 += n
+                        total_sent += n
+                    continue
+            var off = 0
             while off < chunk_len:
                 var sub = chunk.unsafe_subspan(
                     offset=off, length=chunk_len - off
@@ -1831,17 +2088,20 @@ def _flush_split_wbio_locked[
                 cp[].session.net_read_commit(n)
                 off += n
                 total_sent += n
+        cp[].ssl_write_in_progress = prev_ssl_write_in_prog
         cp[]._flushing = False
         return total_sent
     except err:
-        if total_sent > 0 or poison_on_any_err:
+        if total_sent > 0 or poison_on_any_err or precommitted:
             cp[].poisoned = True
             cp[].session.poisoned = True
+        cp[].ssl_write_in_progress = prev_ssl_write_in_prog
         cp[]._flushing = False
         raise err
 
 
 struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
+    AsyncClose,
     AsyncRead,
     Deinitable where (
         conforms_to(R, Deinitable) and conforms_to(W, Deinitable)
@@ -2095,6 +2355,8 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                     self._last_err.set(TlsError.POISONED)
                     raise IoError.CONNABORTED
 
+            if cp[].session.has_session_cache():
+                cp[].session.refresh_cache_clock(io.io_now_ns())
             var pending_before = cp[].session.net_pending()
             var step = cp[].session.read_plaintext(buf)
             var pending_after = cp[].session.net_pending()
@@ -2268,14 +2530,11 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         if cp[].poisoned:
             sess.poisoned = True
         var io_tout = cp[].io_timeout
+        var slab_opt = cp[].slab
         Pointer(to=cp[].write_flush_mutex).unsafe_deinit_pointee()
         Pointer(to=cp[].read_half_mutex).unsafe_deinit_pointee()
         Pointer(to=cp[].refs).unsafe_deinit_pointee()
-        dealloc(
-            ThinAllocation[_TlsSplitCore[Self.R, Self.W]](
-                unsafe_owned_ptr=cp
-            ).unsafe_with_layout(Layout[_TlsSplitCore[Self.R, Self.W]].single())
-        )
+        _free_tls_split_core_storage(cp, slab_opt)
         return TlsStream[TcpStream](tcp^, sess^, io_tout)
 
     def close[I: Io](deinit self, mut io: I) raises IoError:
@@ -2342,7 +2601,9 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
 
 
 struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
+    AsyncClose,
     AsyncWrite,
+    AsyncWriteVectored,
     Deinitable where (
         conforms_to(R, Deinitable) and conforms_to(W, Deinitable)
     ) else (
@@ -2882,7 +3143,25 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                 self._last_err = cp[].session.last_write_err
                 raise step.error().to_io_error()
 
+    @inline(.always)
     def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        return self.write_chain_with(io, chain, None, StopToken())
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self.write_chain_with(io, chain, timeout, stop_token)
+
+    def write_chain_with[
         I: Io
     ](
         mut self,
@@ -3092,6 +3371,64 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         self._last_err.clear()
         _ = mtx_guard^
         return total_written
+
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        """Coalesces up to 16 KiB from `iovs` into a single `SSL_write` record (zero heap allocs).
+        """
+        var n_iovs = len(iovs)
+        if n_iovs == 0:
+            return 0
+        var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
+            uninitialized=True
+        )
+        var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var stage_len = 0
+        var first_idx = -1
+        for i in range(n_iovs):
+            var seg_len = Int(iovs[i].iov_len)
+            if seg_len <= 0:
+                continue
+            guard case .some(base) = iovs[i].iov_base else:
+                continue
+            var seg_ptr = (
+                base.unsafe_bitcast[UInt8]()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            if stage_len == 0 and first_idx < 0:
+                first_idx = i
+                if (
+                    seg_len >= Self._WRITE_CHAIN_COALESCE_SIZE
+                    or i == n_iovs - 1
+                ):
+                    return self.write(
+                        io,
+                        Span[UInt8, ImmUntrackedOrigin](
+                            unsafe_ptr=seg_ptr, length=seg_len
+                        ),
+                    )
+            var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
+            var to_copy = seg_len if seg_len <= space else space
+            unsafe_memcpy(
+                dest=stage_ptr.unsafe_offset(stage_len),
+                src=seg_ptr,
+                count=to_copy,
+            )
+            stage_len += to_copy
+            if stage_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
+                break
+        if stage_len == 0:
+            return 0
+        return self.write(
+            io,
+            Span[UInt8, ImmUntrackedOrigin](
+                unsafe_ptr=stage_ptr.as_imm(), length=stage_len
+            ),
+        )
 
     def flush[I: Io](mut self, mut io: I) raises IoError:
         guard case .some(cp) = self._core else:
@@ -3530,7 +3867,25 @@ struct TlsWriteHalfHandle[
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
-        return self._ptr[].write_chain(io, chain, timeout, stop_token)
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_vectored[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].write_vectored(io, iovs)
 
     @inline(.always)
     def flush[I: Io](self, mut io: I) raises IoError:

@@ -2,8 +2,8 @@
 
 from std.ffi import c_long
 
-from perno.core.duration import Duration
-from perno.core.traits import Send
+from perno import Duration
+from perno.spi import Send
 from perno_tls.certs import (
     CertKeyPair,
     OcspResponse,

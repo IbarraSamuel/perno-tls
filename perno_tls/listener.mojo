@@ -2,11 +2,8 @@
 
 from std.memory import MutPointer, Pointer
 
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.io.tcp import SockAddr, TcpListener, TcpStream
-from perno.io.traits import Io
+from perno import Duration, IoError, SockAddr, StopToken, TcpListener, TcpStream
+from perno.spi import AsyncClose, Io
 from perno_tls.acceptor import TlsAcceptor
 from perno_tls.error import TlsError
 from perno_tls.stream import ClosingTlsStream, TlsStream
@@ -74,7 +71,7 @@ struct TlsIncoming(Movable):
             pass
 
 
-struct TlsListener(Movable):
+struct TlsListener(AsyncClose, Movable):
     """TCP listener paired with a `TlsAcceptor`, supporting decoupled `accept_incoming`.
     """
 

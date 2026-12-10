@@ -5,7 +5,7 @@ from std.ffi import c_int, c_size_t, c_uint
 from std.memory import Pointer
 from std.sys import inlined_assembly
 
-from perno.core.traits import Send, Sync
+from perno.spi import Send, Sync
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.error import TlsError
 from perno_tls.ffi.openssl3 import (

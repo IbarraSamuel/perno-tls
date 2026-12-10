@@ -8,6 +8,7 @@ from perno import (
     IoError,
     RuntimeConfig,
     SockAddr,
+    TcpListener,
     TcpStream,
     sim_run,
 )
@@ -16,7 +17,7 @@ from perno.io.stream import AsyncRead, AsyncWrite, read_exact
 from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
 from perno.io.traits import Io
 from perno.proactor import SimProactor
-from perno.spi import Proactor, Runtime, with_default_runtime
+from perno.spi import AsyncClose, Proactor, Runtime, with_default_runtime
 from perno_tls import (
     CertKeyPair,
     RootCertStore,
@@ -193,7 +194,12 @@ struct _CustomSplittable(SplittableStream):
     def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
         pass
 
-    def into_split(deinit self) -> Tuple[Self.ReadHalf, Self.WriteHalf]:
+    def into_split[
+        I: Io
+    ](deinit self, mut io: I) raises IoError -> Tuple[
+        Self.ReadHalf, Self.WriteHalf
+    ]:
+        _ = io
         return (
             _MemReadHalf(self.state, self.is_a),
             _MemWriteHalf(self.state, self.is_a),
@@ -248,7 +254,7 @@ def test_split_reunite_mismatch_and_custom_splittable() raises:
                             mut io3: FiberIo[SimProactor],
                             var st: TlsStream[TcpStream],
                         ) raises:
-                            var rh, wh = st^.into_split()
+                            var rh, wh = st^.into_split(io3)
                             assert_true(rh.is_peer_of(wh))
                             assert_true(wh.is_peer_of(rh))
                             var reunited = rh^.reunite(wh^)
@@ -272,8 +278,8 @@ def test_split_reunite_mismatch_and_custom_splittable() raises:
                 # Connection 1 & Connection 2: test peer mismatch rejection + valid reunite
                 var c1 = connector.connect_addr(io, addr, "localhost")
                 var c2 = connector.connect_addr(io, addr, "localhost")
-                var r1, w1 = c1^.into_split()
-                var r2, w2 = c2^.into_split()
+                var r1, w1 = c1^.into_split(io)
+                var r2, w2 = c2^.into_split(io)
 
                 assert_true(r1.is_peer_of(w1))
                 assert_false(r1.is_peer_of(w2))
@@ -321,8 +327,8 @@ def test_split_reunite_mismatch_and_custom_splittable() raises:
         var custom_srv = TlsStream[_CustomSplittable](
             _CustomSplittable(st, False), s_sess^
         )
-        var cr, cw = custom_cli^.into_split()
-        var sr, sw = custom_srv^.into_split()
+        var cr, cw = custom_cli^.into_split(io)
+        var sr, sw = custom_srv^.into_split(io)
         cw.write_all(io, Bytes.from_static("custom-split-ok").as_span())
         var rbuf = Array[UInt8, 32](fill=UInt8(0))
         read_exact(sr, io, Span(rbuf)[0:15])
@@ -358,7 +364,7 @@ def _run_duplex[P: Proactor](mut io: FiberIo[P]) raises -> Bool:
                 var lp_arg: MutPointer[TlsListener, MutUntrackedOrigin],
             ) raises:
                 var st = lp_arg[].accept(io2)
-                var rh, wh = st^.into_split()
+                var rh, wh = st^.into_split(io2)
 
                 with io2.scope() as sgrp:
 
@@ -397,7 +403,7 @@ def _run_duplex[P: Proactor](mut io: FiberIo[P]) raises -> Bool:
             grp[].spawn(io, lp, _server_task, usable_stack_bytes=262144)
 
             var cli = connector.connect_addr(io, addr, "localhost")
-            var crh, cwh = cli^.into_split()
+            var crh, cwh = cli^.into_split(io)
             with io.scope() as cgrp:
 
                 def _cli_writer(
@@ -485,7 +491,7 @@ def test_split_poison_propagation_and_abort() raises:
         var custom_cli = TlsStream[_CustomSplittable](
             _CustomSplittable(st, True), c_sess^
         )
-        var rh, wh = custom_cli^.into_split()
+        var rh, wh = custom_cli^.into_split(io)
 
         var write_failed = False
         try:
@@ -554,7 +560,7 @@ def test_split_key_update_after_write_close() raises:
                 grp[].spawn(io, l_ptr, _server_task, usable_stack_bytes=262144)
 
                 var cli = connector.connect_addr(io, addr, "localhost")
-                var rh, wh = cli^.into_split()
+                var rh, wh = cli^.into_split(io)
                 # Close client write half before server requests peer KeyUpdate
                 wh^.close(io)
                 with rh^.closing(io) as r_ref:
@@ -608,7 +614,7 @@ def test_split_unexpected_eof_not_masked() raises:
                 grp[].spawn(io, l_ptr, _server_abort, usable_stack_bytes=262144)
 
                 var cli = connector.connect_addr(io, addr, "localhost")
-                var rh, wh = cli^.into_split()
+                var rh, wh = cli^.into_split(io)
                 var buf = Array[UInt8, 32](fill=UInt8(0))
                 var got_connaborted = False
                 try:
@@ -624,7 +630,7 @@ def test_split_unexpected_eof_not_masked() raises:
     assert_true(sim_run(_entry, strict_fds=True).into_value())
 
 
-struct _LinearReadHalf(AsyncRead, not Deinitable, Movable):
+struct _LinearReadHalf(AsyncClose, AsyncRead, not Deinitable, Movable):
     def __init__(out self):
         pass
 
@@ -638,7 +644,7 @@ struct _LinearReadHalf(AsyncRead, not Deinitable, Movable):
         pass
 
 
-struct _LinearWriteHalf(AsyncWrite, not Deinitable, Movable):
+struct _LinearWriteHalf(AsyncClose, AsyncWrite, not Deinitable, Movable):
     def __init__(out self):
         pass
 
@@ -684,7 +690,12 @@ struct _LinearSplittable(
     def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
         pass
 
-    def into_split(deinit self) -> Tuple[_LinearReadHalf, _LinearWriteHalf]:
+    def into_split[
+        I: Io
+    ](deinit self, mut io: I) raises IoError -> Tuple[
+        _LinearReadHalf, _LinearWriteHalf
+    ]:
+        _ = io
         return (_LinearReadHalf(), _LinearWriteHalf())
 
 
@@ -754,7 +765,7 @@ def test_split_accessors_coalescing_deadline_and_conditional_deinit() raises:
                     var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
                 ) raises {imm expected_len}:
                     var st = lptr[].accept(io2)
-                    var rh, wh = st^.into_split()
+                    var rh, wh = st^.into_split(io2)
                     with rh^.closing(io2) as r:
                         with wh^.closing(io2) as w:
                             assert_equal(r.selected_alpn().value(), "h2")
@@ -786,7 +797,7 @@ def test_split_accessors_coalescing_deadline_and_conditional_deinit() raises:
                 grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
 
                 var cli = connector.connect_addr(io, addr, "localhost")
-                var cr, cw = cli^.into_split()
+                var cr, cw = cli^.into_split(io)
                 with cr^.closing(io) as r:
                     with cw^.closing(io) as w:
                         assert_equal(r.selected_alpn().value(), "h2")
@@ -835,7 +846,7 @@ def test_split_accessors_coalescing_deadline_and_conditional_deinit() raises:
         var lin_tls = TlsStream[_LinearSplittable](
             _LinearSplittable(), cli_sess^
         )
-        var lrh, lwh = lin_tls^.into_split()
+        var lrh, lwh = lin_tls^.into_split(io)
         var payload = List[UInt8](length=40_000, fill=UInt8(0x42))
         var timed_out = False
         try:
@@ -849,6 +860,142 @@ def test_split_accessors_coalescing_deadline_and_conditional_deinit() raises:
             "TlsWriteHalf.write_all must enforce a single overall deadline",
         )
         _ = srv_sess^
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def test_split_error_paths_zero_fd_leak_and_wbio_wraparound() raises:
+    """Verifies `into_split(io)` closes FDs on error (`strict_fds=True`) and 2-iovec split wraparound.
+    """
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var acceptor = _make_tls13_acceptor()
+        var connector = _make_tls13_connector()
+
+        # 1. Precondition failure on un-handshaked TlsStream[TcpStream] -> INVAL, zero FD leak
+        var plain_l = TcpListener.bind(io, SockAddr.loopback(0))
+        var paddr = plain_l.local_addr()
+        with plain_l^.closing(io) as pl:
+            var plp = pl._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _accept_and_close(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TcpListener, MutUntrackedOrigin],
+                ) raises:
+                    var sock = lptr[].accept(io2)
+                    var b = Array[UInt8, 4](fill=UInt8(0))
+                    try:
+                        _ = sock.read(io2, Span(b))
+                    except:
+                        pass
+                    sock^.close(io2)
+
+                grp[].spawn(io, plp, _accept_and_close)
+                var be = OpenSsl3Backend()
+                var c_owner = ClientSslCtxOwner.build(
+                    be,
+                    TlsClientConfig(
+                        verify_mode=TlsVerifyMode.INSECURE_SKIP_VERIFY
+                    ),
+                )
+                var raw_sess = TlsSession.new_client(
+                    be,
+                    ClientSslCtxGuard(c_owner^),
+                    "localhost",
+                    verify_mode=TlsVerifyMode.INSECURE_SKIP_VERIFY,
+                    verify_time_secs=Optional(VALID_NOT_BEFORE_SECS + 10_000),
+                )
+                var unhandshaked = TlsStream[TcpStream](
+                    TcpStream.connect(io, paddr), raw_sess^
+                )
+                var got_inval = False
+                try:
+                    var rh, wh = unhandshaked^.into_split(io)
+                    rh^.abort(io)
+                    wh^.abort(io)
+                except err:
+                    got_inval = err == IoError.INVAL
+                assert_true(got_inval)
+
+        # 2. Precondition failure on poisoned TlsStream[TcpStream] -> CONNABORTED, zero FD leak
+        var tls_l = TlsListener.bind(io, SockAddr.loopback(0), acceptor.copy())
+        var taddr = tls_l.local_addr()
+        with tls_l^.closing(io) as tl:
+            var tlp = tl._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _tls_srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    # Conn A: exchange 2 bytes so both sides complete TLS 1.3 handshake before client poisons
+                    var s_a = lptr[].accept(io2)
+                    var d = Array[UInt8, 4](fill=UInt8(0))
+                    read_exact(s_a, io2, Span(d)[0:2])
+                    s_a.write_all(io2, Span(d)[0:2])
+                    try:
+                        _ = s_a.read(io2, Span(d))
+                    except:
+                        pass
+                    s_a^.abort(io2)
+
+                    # Conn B: 2-iovec split BIO ring wraparound (10 x 19_123 B echo)
+                    var s_b = lptr[].accept(io2)
+                    var rh, wh = s_b^.into_split(io2)
+                    with rh^.closing(io2) as r:
+                        with wh^.closing(io2) as w:
+                            var buf = List[UInt8](length=19_123, fill=UInt8(0))
+                            for _ in range(10):
+                                read_exact(r[], io2, Span(buf))
+                                w.write_all(io2, Span(buf))
+
+                grp[].spawn(io, tlp, _tls_srv, usable_stack_bytes=262144)
+
+                # Conn A: poison stream, then attempt into_split(io) -> CONNABORTED, zero FD leak
+                var poisoned_cli = connector.connect_addr(
+                    io, taddr, "localhost"
+                )
+                poisoned_cli.write_all(io, Bytes.from_static("ok").as_span())
+                var ack_a = Array[UInt8, 2](fill=UInt8(0))
+                read_exact(poisoned_cli, io, Span(ack_a))
+                poisoned_cli.session.poisoned = True
+                var got_aborted = False
+                try:
+                    var rh, wh = poisoned_cli^.into_split(io)
+                    rh^.abort(io)
+                    wh^.abort(io)
+                except err:
+                    got_aborted = err == IoError.CONNABORTED
+                assert_true(got_aborted)
+
+                # Conn B: concurrent split 2-iovec BIO ring wraparound verification
+                var wrap_cli = connector.connect_addr(io, taddr, "localhost")
+                var cr, cw = wrap_cli^.into_split(io)
+                with io.scope() as cgrp:
+
+                    def _writer(
+                        mut io3: FiberIo[SimProactor],
+                        var w_half: TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf],
+                    ) raises:
+                        with w_half^.closing(io3) as w:
+                            var tx = List[UInt8](length=19_123, fill=UInt8(0))
+                            for c_idx in range(10):
+                                for j in range(19_123):
+                                    tx[j] = UInt8((c_idx * 17 + j) & 0xFF)
+                                w.write_all(io3, Span(tx))
+
+                    cgrp[].spawn(io, cw^, _writer, usable_stack_bytes=262144)
+                    with cr^.closing(io) as r:
+                        var rx = List[UInt8](length=19_123, fill=UInt8(0))
+                        for c_idx in range(10):
+                            read_exact(r[], io, Span(rx))
+                            for j in range(19_123):
+                                assert_equal(
+                                    rx[j], UInt8((c_idx * 17 + j) & 0xFF)
+                                )
         return True
 
     assert_true(sim_run(_entry, strict_fds=True).into_value())

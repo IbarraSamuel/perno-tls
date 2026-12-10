@@ -1,4 +1,4 @@
-"""Example 5: Full-duplex `into_split()` (`TlsReadHalf` / `TlsWriteHalf`) with concurrent TLS 1.3 `key_update`."""
+"""Example 5: Full-duplex `into_split(io)` (`TlsReadHalf` / `TlsWriteHalf`) with concurrent TLS 1.3 `key_update`."""
 
 from std.collections import Array
 from std.memory import MutPointer
@@ -62,7 +62,7 @@ def main() raises:
                     var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
                 ) raises:
                     var st = lptr[].accept(io2)
-                    var rh, wh = st^.into_split()
+                    var rh, wh = st^.into_split(io2)
                     with io2.scope() as sgrp:
 
                         def _srv_writer(
@@ -95,7 +95,7 @@ def main() raises:
                 grp[].spawn(io, lp, _server, usable_stack_bytes=262144)
 
                 var cli = connector.connect_addr(io, addr, "localhost")
-                var cr, cw = cli^.into_split()
+                var cr, cw = cli^.into_split(io)
                 with io.scope() as cgrp:
 
                     def _cli_writer(

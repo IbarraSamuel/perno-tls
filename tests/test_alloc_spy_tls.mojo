@@ -273,7 +273,7 @@ def _run_zero_steady_state_split_halves[
                     var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
                 ) raises:
                     var st = lptr[].accept(io2)
-                    var rh, wh = st^.into_split()
+                    var rh, wh = st^.into_split(io2)
                     var buf = Array[UInt8, 512](fill=UInt8(0))
                     while True:
                         var n = rh.read(io2, Span(buf))
@@ -286,7 +286,30 @@ def _run_zero_steady_state_split_halves[
                 grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
 
                 var cli = connector.connect_addr(io, addr, "localhost")
-                var cr, cw = cli^.into_split()
+                # Warmup shard slab with 1 into_split(io) + reunite() cycle
+                var w_r, w_w = cli^.into_split(io)
+                cli = w_r^.reunite(w_w^)
+
+                # Verify steady-state slab-backed into_split(io) + reunite() hits strictly 0 allocs!
+                if spy_ptr[].active:
+                    spy_ptr[].reset()
+                for _ in range(16):
+                    var sr, sw = cli^.into_split(io)
+                    cli = sr^.reunite(sw^)
+                if spy_ptr[].active:
+                    var split_cnt = spy_ptr[].count()
+                    if split_cnt != UInt64(0):
+                        spy_ptr[].dump_recent()
+                    assert_equal(
+                        split_cnt,
+                        UInt64(0),
+                        (
+                            "Slab-backed TlsStream.into_split(io) + reunite()"
+                            " must hit 0 heap allocs"
+                        ),
+                    )
+
+                var cr, cw = cli^.into_split(io)
                 var tx = Array[UInt8, 512](fill=UInt8(0x3C))
                 var rx = Array[UInt8, 512](fill=UInt8(0))
 
@@ -354,7 +377,7 @@ def _run_zero_steady_state_maybe_tls[
                     var ms = MaybeTlsStream[TcpStream].plain(sock^)
                     with ms^.closing(io2) as s:
                         var buf = Array[UInt8, 256](fill=UInt8(0))
-                        for _ in range(40):
+                        for _ in range(48):
                             read_exact(s[], io2, Span(buf))
                             s.write_all(io2, Span(buf))
 
@@ -379,6 +402,35 @@ def _run_zero_steady_state_maybe_tls[
                             (
                                 "MaybeTlsStream(Plain) steady-state must hit 0"
                                 " allocs"
+                            ),
+                        )
+
+                    # Verify plaintext MaybeTlsStream.write_chain (writev) + probe_idle_healthy hit 0 allocs
+                    var seg = Bytes.from_static(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    )
+                    var plain_chains = List[BufChain](capacity=8)
+                    for _ in range(8):
+                        var ch = BufChain()
+                        for _ in range(4):
+                            ch.push(seg.copy())
+                        plain_chains.append(ch^)
+                    if spy_ptr[].active:
+                        spy_ptr[].reset()
+                    for i in range(8):
+                        assert_true(c.probe_idle_healthy(io))
+                        _ = c.write_chain(io, plain_chains[i])
+                        read_exact(c[], io, Span(rx))
+                    if spy_ptr[].active:
+                        var plain_wv_cnt = spy_ptr[].count()
+                        if plain_wv_cnt != UInt64(0):
+                            spy_ptr[].dump_recent()
+                        assert_equal(
+                            plain_wv_cnt,
+                            UInt64(0),
+                            (
+                                "MaybeTlsStream(Plain) write_chain +"
+                                " probe_idle_healthy must hit 0 allocs"
                             ),
                         )
 
@@ -435,6 +487,21 @@ def _run_zero_steady_state_maybe_tls[
                             (
                                 "MaybeTlsStream(Tls) exceeded bare OpenSSL 3.x"
                                 " WPACKET_SUB bound"
+                            ),
+                        )
+                        # Verify TLS probe_idle_healthy hits strictly 0 allocs on idle conn
+                        spy_ptr[].reset()
+                        for _ in range(16):
+                            assert_true(c.probe_idle_healthy(io))
+                        var probe_cnt = spy_ptr[].count()
+                        if probe_cnt != UInt64(0):
+                            spy_ptr[].dump_recent()
+                        assert_equal(
+                            probe_cnt,
+                            UInt64(0),
+                            (
+                                "MaybeTlsStream(Tls).probe_idle_healthy must"
+                                " hit 0 allocs on idle conn"
                             ),
                         )
         return True

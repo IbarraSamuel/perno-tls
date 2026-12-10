@@ -243,7 +243,7 @@ struct _LifecycleBatchApp(RuntimeApp):
                     ) raises {imm total_cycles}:
                         for i in range(total_cycles):
                             var st = lptr[].accept(io2)
-                            var rh, wh = st^.into_split()
+                            var rh, wh = st^.into_split(io2)
                             var buf = Array[UInt8, 8](fill=UInt8(0))
                             read_exact(rh, io2, Span(buf)[0:4])
                             wh.write_all(io2, Span(buf)[0:4])
@@ -282,7 +282,7 @@ struct _LifecycleBatchApp(RuntimeApp):
                             i % 5 != 0
                         ) else "sub.example.com"
                         var cli = connector.connect_addr(io, addr, host)
-                        var cr, cw = cli^.into_split()
+                        var cr, cw = cli^.into_split(io)
                         cw.write_all(io, Bytes.from_static("life").as_span())
                         var rbuf = Array[UInt8, 8](fill=UInt8(0))
                         read_exact(cr, io, Span(rbuf)[0:4])

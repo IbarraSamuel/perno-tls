@@ -1,22 +1,28 @@
 """Zero-vtable `MaybeTlsStream[S]` (`Plain | Tls`), linear `ClosingMaybeTlsStream`, and split halves."""
 
 from std.collections import Array
+from std.ffi import c_int, external_call
 from std.memory import MaybeUninit, MutPointer, Pointer
+from std.sys import CompilationTarget
 
+from perno import Duration, IoError, SockAddr, StopToken, TcpStream
 from perno.bytes import BufChain
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.io.stream import AsyncRead, AsyncWrite
-from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf, SockAddr, TcpStream
-from perno.io.traits import Io
-from perno.sys.socket import iovec
+from perno.spi import (
+    AsyncClose,
+    AsyncRead,
+    AsyncWrite,
+    AsyncWriteVectored,
+    Io,
+    OwnedReadHalf,
+    OwnedWriteHalf,
+    SplittableStream,
+    iovec,
+)
 from perno_tls._compat import downcast, forget_deinit, rebind_var
 from perno_tls.config import TlsVersion
 from perno_tls.error import TlsError, TlsErrorContext
 from perno_tls.session import TlsConnectionInfo
 from perno_tls.stream import (
-    SplittableStream,
     TlsReadHalf,
     TlsStream,
     TlsWriteHalf,
@@ -32,16 +38,28 @@ from perno_tls.stream import (
 
 
 struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
+    AsyncClose,
     AsyncRead,
     AsyncWrite,
+    AsyncWriteVectored,
     Deinitable where conforms_to(S, Deinitable) else (
         "Use `with stream^.closing(io) as s:` or `.close(io)` / `.abort(io)` on"
         " a `MaybeTlsStream` wrapping a linear transport"
     ),
     Movable,
+    SplittableStream where conforms_to(S, SplittableStream),
 ):
     """Zero-vtable tagged union over a plain `S` or TLS-encrypted `TlsStream[S]`.
     """
+
+    comptime ReadHalf = MaybeTlsReadHalf[
+        downcast[Self.S, SplittableStream].ReadHalf,
+        downcast[Self.S, SplittableStream].WriteHalf,
+    ]
+    comptime WriteHalf = MaybeTlsWriteHalf[
+        downcast[Self.S, SplittableStream].ReadHalf,
+        downcast[Self.S, SplittableStream].WriteHalf,
+    ]
 
     var _is_tls: Bool
     var _closed: Bool
@@ -343,7 +361,25 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
                 raise IoError.EOF
             off += n
 
+    @inline(.always)
     def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        return self.write_chain_with(io, chain, None, StopToken())
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self.write_chain_with(io, chain, timeout, stop_token)
+
+    def write_chain_with[
         I: Io
     ](
         mut self,
@@ -355,10 +391,23 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
         if self._closed:
             raise IoError.BADF
         if self._is_tls:
-            return self._tls.unsafe_ptr()[].write_chain(
+            return self._tls.unsafe_ptr()[].write_chain_with(
                 io, chain, timeout, stop_token
             )
         var eff_timeout = timeout if timeout else self._io_timeout
+        comptime if Self.S == TcpStream:
+            return (
+                self._plain.unsafe_ptr()
+                .unsafe_bitcast[TcpStream]()[]
+                .write_chain_with(io, chain, eff_timeout, stop_token)
+            )
+        comptime if conforms_to(Self.S, AsyncWriteVectored):
+            if not eff_timeout and not stop_token.stop_possible():
+                return (
+                    self._plain.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.S, AsyncWriteVectored]]()[]
+                    .write_chain(io, chain)
+                )
         var deadline_ns = _compute_deadline_ns(io, eff_timeout)
         var total = 0
         var iovs = Array[iovec, 16](fill=iovec())
@@ -406,6 +455,100 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
                 idx += 1
         return total
 
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        if self._closed:
+            raise IoError.BADF
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].write_vectored(io, iovs)
+        comptime if Self.S == TcpStream:
+            return (
+                self._plain.unsafe_ptr()
+                .unsafe_bitcast[TcpStream]()[]
+                .write_vectored_with(io, iovs, self._io_timeout, StopToken())
+            )
+        comptime if conforms_to(Self.S, AsyncWriteVectored):
+            return (
+                self._plain.unsafe_ptr()
+                .unsafe_bitcast[downcast[Self.S, AsyncWriteVectored]]()[]
+                .write_vectored(io, iovs)
+            )
+        for i in range(len(iovs)):
+            var seg_len = Int(iovs[i].iov_len)
+            if seg_len <= 0:
+                continue
+            guard case .some(base) = iovs[i].iov_base else:
+                continue
+            var seg_ptr = (
+                base.unsafe_bitcast[UInt8]()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            return self.write(
+                io,
+                Span[UInt8, ImmUntrackedOrigin](
+                    unsafe_ptr=seg_ptr, length=seg_len
+                ),
+            )
+        return 0
+
+    def probe_idle_healthy[
+        I: Io
+    ](mut self, mut io: I) -> Bool where Self.S == TcpStream:
+        """Non-blocking idle keep-alive health probe built on `io.io_try_recv`.
+
+        Works identically for both `Plain` and `Tls` variants across live OS
+        proactors and `SimProactor` DST (zero allocations, zero `poll()`/sleep).
+        """
+        if self._closed:
+            return False
+        if self._is_tls:
+            return (
+                self._tls.unsafe_ptr()
+                .unsafe_bitcast[TlsStream[TcpStream]]()[]
+                .probe_idle_healthy(io)
+            )
+        if self._plain_eof:
+            return False
+        var fd = self.fd()
+        if fd < 0:
+            return False
+        var b = Array[UInt8, 1](fill=UInt8(0))
+        try:
+            var n = io.io_try_recv(
+                fd,
+                Pointer(to=b[0]).unsafe_origin_cast[MutUntrackedOrigin](),
+                1,
+            )
+            if n == 0:
+                self._plain_eof = True
+            return False
+        except err:
+            return err == IoError.AGAIN
+
+    def abort_sync(mut self) where Self.S == TcpStream:
+        """Emergency non-`Io` synchronous POSIX-FD teardown for destructor fallbacks.
+
+        Bypasses proactor `io_close(fd)` tracking (`ReadinessAdapter`), so call
+        ONLY in emergency destructors when no `Io` handle exists (e.g., after
+        runtime/pool teardown) and the proactor shard will not reuse the FD.
+        Prefer `.close(io)` or `.abort(io)` whenever an `Io` handle is available.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        if self._is_tls:
+            self._tls.unsafe_ptr().unsafe_bitcast[
+                TlsStream[TcpStream]
+            ]()[].abort_sync()
+        else:
+            comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+                var tcp = self._plain.unsafe_ptr().unsafe_bitcast[TcpStream]()
+                if not tcp[]._closed and tcp[].fd >= 0:
+                    _ = external_call["close", c_int](c_int(tcp[].fd))
+                    tcp[]._closed = True
+
     @inline(.always)
     def flush[I: Io](mut self, mut io: I) raises IoError:
         if self._closed:
@@ -424,11 +567,13 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
         else:
             self._plain.unsafe_ptr()[].shutdown_write(io)
 
+    @inline(.always)
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        self^.close(io, None)
+
     def close[
         I: Io
-    ](
-        deinit self, mut io: I, close_timeout: Optional[Duration] = None
-    ) raises IoError:
+    ](deinit self, mut io: I, close_timeout: Optional[Duration]) raises IoError:
         if self._is_tls:
             var ts = self._tls.unsafe_ptr().unsafe_take_pointee()
             forget_deinit(self._plain^)
@@ -468,39 +613,9 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
             self^, io
         )
 
-    def into_split(
-        deinit self,
-    ) raises TlsError -> Tuple[
-        MaybeTlsReadHalf[OwnedReadHalf, OwnedWriteHalf],
-        MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf],
-    ] where Self.S == TcpStream and not conforms_to(Self.S, SplittableStream):
-        if self._is_tls:
-            var ts = rebind_var[TlsStream[TcpStream]](
-                self._tls.unsafe_ptr().unsafe_take_pointee()
-            )
-            forget_deinit(self._plain^)
-            forget_deinit(self._tls^)
-            var r_half, w_half = ts^.into_split()
-            return (
-                MaybeTlsReadHalf[OwnedReadHalf, OwnedWriteHalf].tls(r_half^),
-                MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf].tls(w_half^),
-            )
-        var ps = rebind_var[TcpStream](
-            self._plain.unsafe_ptr().unsafe_take_pointee()
-        )
-        var io_tout = self._io_timeout
-        forget_deinit(self._plain^)
-        forget_deinit(self._tls^)
-        var r_half, w_half = ps^.into_split()
-        var mr = MaybeTlsReadHalf[OwnedReadHalf, OwnedWriteHalf].plain(r_half^)
-        var mw = MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf].plain(w_half^)
-        mr.set_io_timeout(io_tout)
-        mw.set_io_timeout(io_tout)
-        return (mr^, mw^)
-
-    def into_split(
-        deinit self,
-    ) raises TlsError -> Tuple[
+    def into_split[
+        I: Io
+    ](deinit self, mut io: I) raises IoError -> Tuple[
         MaybeTlsReadHalf[
             downcast[Self.S, SplittableStream].ReadHalf,
             downcast[Self.S, SplittableStream].WriteHalf,
@@ -509,14 +624,17 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
             downcast[Self.S, SplittableStream].ReadHalf,
             downcast[Self.S, SplittableStream].WriteHalf,
         ],
-    ] where (conforms_to(Self.S, SplittableStream) and Self.S != TcpStream):
+    ] where conforms_to(Self.S, SplittableStream):
         comptime R = downcast[Self.S, SplittableStream].ReadHalf
         comptime W = downcast[Self.S, SplittableStream].WriteHalf
+        if self._closed:
+            self^.abort(io)
+            raise IoError.BADF
         if self._is_tls:
             var ts = self._tls.unsafe_ptr().unsafe_take_pointee()
             forget_deinit(self._plain^)
             forget_deinit(self._tls^)
-            var r_half, w_half = ts^.into_split()
+            var r_half, w_half = ts^.into_split(io)
             return (
                 MaybeTlsReadHalf[R, W].tls(r_half^),
                 MaybeTlsWriteHalf[R, W].tls(w_half^),
@@ -527,7 +645,7 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
         var io_tout = self._io_timeout
         forget_deinit(self._plain^)
         forget_deinit(self._tls^)
-        var r_half, w_half = ps^.into_split()
+        var r_half, w_half = ps^.into_split(io)
         var mr = MaybeTlsReadHalf[R, W].plain(r_half^)
         var mw = MaybeTlsWriteHalf[R, W].plain(w_half^)
         mr.set_io_timeout(io_tout)
@@ -616,6 +734,18 @@ struct MaybeTlsStreamHandle[
         return self._ptr[].local_addr(io)
 
     @inline(.always)
+    def probe_idle_healthy[
+        I: Io
+    ](self, mut io: I) -> Bool where Self.S == TcpStream:
+        return self._ptr[].probe_idle_healthy(io)
+
+    @inline(.always)
+    def write_vectored[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].write_vectored(io, iovs)
+
+    @inline(.always)
     def read[
         I: Io
     ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
@@ -673,7 +803,19 @@ struct MaybeTlsStreamHandle[
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
-        return self._ptr[].write_chain(io, chain, timeout, stop_token)
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def flush[I: Io](self, mut io: I) raises IoError:
@@ -745,6 +887,7 @@ struct ClosingMaybeTlsStream[
 
 
 struct MaybeTlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
+    AsyncClose,
     AsyncRead,
     Deinitable where (
         conforms_to(R, Deinitable) and conforms_to(W, Deinitable)
@@ -1069,7 +1212,9 @@ struct MaybeTlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
 
 
 struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
+    AsyncClose,
     AsyncWrite,
+    AsyncWriteVectored,
     Deinitable where (
         conforms_to(R, Deinitable) and conforms_to(W, Deinitable)
     ) else (
@@ -1331,7 +1476,25 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                 raise IoError.EOF
             off += n
 
+    @inline(.always)
     def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        return self.write_chain_with(io, chain, None, StopToken())
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self.write_chain_with(io, chain, timeout, stop_token)
+
+    def write_chain_with[
         I: Io
     ](
         mut self,
@@ -1341,10 +1504,23 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
         if self._is_tls:
-            return self._tls.unsafe_ptr()[].write_chain(
+            return self._tls.unsafe_ptr()[].write_chain_with(
                 io, chain, timeout, stop_token
             )
         var eff_timeout = timeout if timeout else self._io_timeout
+        comptime if Self.W == OwnedWriteHalf:
+            return (
+                self._plain.unsafe_ptr()
+                .unsafe_bitcast[OwnedWriteHalf]()[]
+                .write_chain_with(io, chain, eff_timeout, stop_token)
+            )
+        comptime if conforms_to(Self.W, AsyncWriteVectored):
+            if not eff_timeout and not stop_token.stop_possible():
+                return (
+                    self._plain.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.W, AsyncWriteVectored]]()[]
+                    .write_chain(io, chain)
+                )
         var deadline_ns = _compute_deadline_ns(io, eff_timeout)
         var total = 0
         var iovs = Array[iovec, 16](fill=iovec())
@@ -1391,6 +1567,42 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                     chain.advance(n)
                 idx += 1
         return total
+
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].write_vectored(io, iovs)
+        comptime if Self.W == OwnedWriteHalf:
+            return (
+                self._plain.unsafe_ptr()
+                .unsafe_bitcast[OwnedWriteHalf]()[]
+                .write_vectored_with(io, iovs, self._io_timeout, StopToken())
+            )
+        comptime if conforms_to(Self.W, AsyncWriteVectored):
+            return (
+                self._plain.unsafe_ptr()
+                .unsafe_bitcast[downcast[Self.W, AsyncWriteVectored]]()[]
+                .write_vectored(io, iovs)
+            )
+        for i in range(len(iovs)):
+            var seg_len = Int(iovs[i].iov_len)
+            if seg_len <= 0:
+                continue
+            guard case .some(base) = iovs[i].iov_base else:
+                continue
+            var seg_ptr = (
+                base.unsafe_bitcast[UInt8]()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            return self.write(
+                io,
+                Span[UInt8, ImmUntrackedOrigin](
+                    unsafe_ptr=seg_ptr, length=seg_len
+                ),
+            )
+        return 0
 
     @inline(.always)
     def flush[I: Io](mut self, mut io: I) raises IoError:
@@ -1692,7 +1904,25 @@ struct MaybeTlsWriteHalfHandle[
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
-        return self._ptr[].write_chain(io, chain, timeout, stop_token)
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_vectored[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].write_vectored(io, iovs)
 
     @inline(.always)
     def flush[I: Io](self, mut io: I) raises IoError:

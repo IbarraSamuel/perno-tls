@@ -3,7 +3,7 @@
 from std.ffi import c_int, c_long, c_size_t
 from std.memory import ImmOpaquePointer, MutOpaquePointer
 
-from perno.core.traits import Send, Sync
+from perno.spi import Send, Sync
 from perno_tls.error import TlsError, TlsErrorContext
 
 comptime BackendOpaque = MutOpaquePointer[MutUntrackedOrigin]

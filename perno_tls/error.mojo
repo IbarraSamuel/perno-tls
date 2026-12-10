@@ -4,7 +4,7 @@ from std.collections import Array
 from std.ffi import c_char, c_size_t, c_ulong
 from std.memory import MutPointer, Pointer
 
-from perno.core.error import IoError
+from perno import IoError
 
 
 # ===-----------------------------------------------------------------------===#

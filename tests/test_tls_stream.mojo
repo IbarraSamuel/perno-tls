@@ -30,6 +30,7 @@ from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_tls import (
     CertKeyPair,
     ClientAuthMode,
+    MaybeTlsStream,
     RootCertStore,
     SessionCacheConfig,
     SessionCacheMode,
@@ -1016,6 +1017,386 @@ def test_tls12_handshake_roundtrip_and_ticket_resumption() raises:
         return True
 
     assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def test_probe_idle_healthy_live_and_sim() raises:
+    """Verifies `probe_idle_healthy(io)` across all 5 states on both SimProactor and live OS.
+    """
+
+    def _run_probe_suite[P: Proactor](mut io: FiberIo[P]) raises -> Bool:
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+        var connector = _make_connector()
+
+        # --- Part A: TLS stream & MaybeTlsStream(Tls) (5 scenarios) ---
+        var tls_l = TlsListener.bind(io, SockAddr.loopback(0), acceptor.copy())
+        var taddr = tls_l.local_addr()
+        with tls_l^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _tls_srv(
+                    mut io2: FiberIo[P],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    # 1. Healthy idle + TLS 1.3 KeyUpdate + echo
+                    var s1 = lptr[].accept(io2)
+                    with s1^.closing(io2) as st:
+                        var b1 = Array[UInt8, 8](fill=UInt8(0))
+                        # Wait for client's first probe to finish, then trigger KeyUpdate
+                        read_exact(st[], io2, Span(b1)[0:2])
+                        st[].key_update(io2, request_peer_update=True)
+                        # Wait for client's second roundtrip after KeyUpdate probe
+                        read_exact(st[], io2, Span(b1)[0:4])
+                        st.write_all(io2, Span(b1)[0:4])
+
+                    # 2. Clean peer close (close_notify)
+                    var s2 = lptr[].accept(io2)
+                    s2^.close(io2)
+
+                    # 3. Abrupt peer abort (no close_notify)
+                    var s3 = lptr[].accept(io2)
+                    s3^.abort(io2)
+
+                    # 4. Unsolicited application bytes while client thinks conn is idle
+                    var s4 = lptr[].accept(io2)
+                    with s4^.closing(io2) as st4:
+                        st4.write_all(
+                            io2, Bytes.from_static("unsolicited").as_span()
+                        )
+                        io2.sleep(Duration.ms(60))
+
+                grp[].spawn(io, lp, _tls_srv, usable_stack_bytes=262144)
+
+                # 1. Healthy idle + KeyUpdate absorption via MaybeTlsStream(Tls)
+                var c1 = MaybeTlsStream[TcpStream].tls(
+                    connector.connect_addr(io, taddr, "localhost")
+                )
+                with c1^.closing(io) as s1:
+                    io.sleep(Duration.ms(15))
+                    # Absorbs TLS 1.3 NewSessionTicket silently & reports healthy
+                    assert_true(s1.probe_idle_healthy(io))
+                    s1.write_all(io, Bytes.from_static("go").as_span())
+                    io.sleep(Duration.ms(25))
+                    # Absorbs server's KeyUpdate + flushes response silently & reports healthy
+                    assert_true(s1.probe_idle_healthy(io))
+                    s1.write_all(io, Bytes.from_static("echo").as_span())
+                    var rx1 = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(s1[], io, Span(rx1)[0:4])
+                    assert_equal(
+                        String(unsafe_from_utf8=Span(rx1)[0:4]), "echo"
+                    )
+
+                # 2. Clean peer close_notify -> False & is_read_eof() == True
+                var c2 = connector.connect_addr(io, taddr, "localhost")
+                with c2^.closing(io) as s2:
+                    io.sleep(Duration.ms(25))
+                    assert_false(s2.probe_idle_healthy(io))
+                    assert_true(s2.is_read_eof())
+
+                # 3. Abrupt peer abort -> False
+                var c3 = connector.connect_addr(io, taddr, "localhost")
+                io.sleep(Duration.ms(25))
+                assert_false(c3.probe_idle_healthy(io))
+                c3^.abort(io)
+
+                # 4. Unsolicited application bytes while idle -> False
+                var c4 = MaybeTlsStream[TcpStream].tls(
+                    connector.connect_addr(io, taddr, "localhost")
+                )
+                io.sleep(Duration.ms(25))
+                assert_false(c4.probe_idle_healthy(io))
+                c4^.abort(io)
+
+        # --- Part B: Plain MaybeTlsStream (healthy, peer FIN, unsolicited bytes) ---
+        var plain_l = TcpListener.bind(io, SockAddr.loopback(0))
+        var paddr = plain_l.local_addr()
+        with plain_l^.closing(io) as pl:
+            var plp = pl._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _plain_srv(
+                    mut io2: FiberIo[P],
+                    var lptr: MutPointer[TcpListener, MutUntrackedOrigin],
+                ) raises:
+                    # 1. Healthy idle then echo
+                    var p1 = lptr[].accept(io2)
+                    with p1^.closing(io2) as sp1:
+                        var b = Array[UInt8, 4](fill=UInt8(0))
+                        read_exact(sp1[], io2, Span(b))
+                        write_all(sp1[], io2, Span(b))
+
+                    # 2. Peer FIN
+                    var p2 = lptr[].accept(io2)
+                    p2^.close(io2)
+
+                    # 3. Unsolicited bytes
+                    var p3 = lptr[].accept(io2)
+                    with p3^.closing(io2) as sp3:
+                        write_all(
+                            sp3[], io2, Bytes.from_static("junk").as_span()
+                        )
+                        io2.sleep(Duration.ms(60))
+
+                grp[].spawn(io, plp, _plain_srv)
+
+                # 1. Healthy plain -> True & subsequent echo works
+                var mp1 = MaybeTlsStream[TcpStream].plain(
+                    TcpStream.connect(io, paddr)
+                )
+                with mp1^.closing(io) as m1:
+                    io.sleep(Duration.ms(15))
+                    assert_true(m1.probe_idle_healthy(io))
+                    m1.write_all(io, Bytes.from_static("okay").as_span())
+                    var rx = Array[UInt8, 4](fill=UInt8(0))
+                    read_exact(m1[], io, Span(rx))
+                    assert_equal(String(unsafe_from_utf8=Span(rx)), "okay")
+
+                # 2. Peer FIN -> False & is_read_eof() == True
+                var mp2 = MaybeTlsStream[TcpStream].plain(
+                    TcpStream.connect(io, paddr)
+                )
+                with mp2^.closing(io) as m2:
+                    io.sleep(Duration.ms(25))
+                    assert_false(m2.probe_idle_healthy(io))
+                    assert_true(m2.is_read_eof())
+
+                # 3. Unsolicited bytes -> False
+                var mp3 = MaybeTlsStream[TcpStream].plain(
+                    TcpStream.connect(io, paddr)
+                )
+                io.sleep(Duration.ms(25))
+                assert_false(mp3.probe_idle_healthy(io))
+                mp3^.abort(io)
+        return True
+
+    def _sim_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        return _run_probe_suite(io)
+
+    assert_true(sim_run(_sim_entry, strict_fds=True).into_value())
+
+    def _live_entry[P: Proactor](mut rt: Runtime[P]) raises -> Bool:
+        return rt.run_fiber(_run_probe_suite[P])
+
+    assert_true(
+        with_default_runtime[Bool, _live_entry](RuntimeConfig(num_p_shards=1))
+    )
+
+
+def test_connect_addr_deadline_wbio_wraparound_and_abort_sync() raises:
+    """Tests `connect_addr` shared deadline/cancel, 2-iovec BIO ring wraparound, and `abort_sync`.
+    """
+
+    # 1. connect_addr pre-cancelled StopToken + hanging ServerHello single deadline (strict_fds=True)
+    def _sim_connect_and_wrap(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+        var connector = _make_connector()
+
+        # Pre-cancelled StopToken -> STOPPED, zero FD leak
+        var stop_src = StopSource()
+        _ = stop_src.request_stop(io.worker())
+        var got_stop = False
+        try:
+            var st = connector.connect_addr(
+                io,
+                SockAddr.loopback(1),
+                "localhost",
+                timeout=Optional(Duration.secs(1)),
+                stop_token=stop_src.token(),
+            )
+            st^.abort(io)
+        except err:
+            got_stop = err == TlsError.from_io_error(IoError.STOPPED)
+        assert_true(got_stop)
+
+        # Hanging TCP peer that accepts TCP but never responds with ServerHello -> single deadline
+        var hang_l = TcpListener.bind(io, SockAddr.loopback(0))
+        var hang_addr = hang_l.local_addr()
+        with hang_l^.closing(io) as hl:
+            var hlp = hl._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _hang_srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TcpListener, MutUntrackedOrigin],
+                ) raises:
+                    var sock = lptr[].accept(io2)
+                    io2.sleep(Duration.ms(200))
+                    sock^.close(io2)
+
+                grp[].spawn(io, hlp, _hang_srv)
+                var t0 = io.io_now_ns()
+                var got_to = False
+                try:
+                    var st = connector.connect_addr(
+                        io,
+                        hang_addr,
+                        "localhost",
+                        timeout=Optional(Duration.ms(40)),
+                    )
+                    st^.abort(io)
+                except err:
+                    got_to = err == TlsError.from_io_error(IoError.TIMED_OUT)
+                var elapsed_ms = (io.io_now_ns() - t0) // UInt64(1_000_000)
+                assert_true(got_to)
+                assert_true(
+                    elapsed_ms >= UInt64(35) and elapsed_ms < UInt64(150)
+                )
+
+        # 2-iovec `_flush_wbio` BIO ring wraparound: 12 x 19_123 B (~229 KiB) across 32 KiB ring
+        comptime _CHUNK_LEN: Int = 19_123
+        comptime _NUM_CHUNKS: Int = 12
+        comptime _TOTAL_LEN: Int = _CHUNK_LEN * _NUM_CHUNKS
+        var tls_l = TlsListener.bind(io, SockAddr.loopback(0), acceptor.copy())
+        var taddr = tls_l.local_addr()
+        with tls_l^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _wrap_srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var st = lptr[].accept(io2)
+                    with st^.closing(io2) as s:
+                        var buf = List[UInt8](length=_CHUNK_LEN, fill=UInt8(0))
+                        for c_idx in range(_NUM_CHUNKS):
+                            read_exact(s[], io2, Span(buf))
+                            for j in range(_CHUNK_LEN):
+                                assert_equal(
+                                    buf[j], UInt8((c_idx * 31 + j) & 0xFF)
+                                )
+                        s.write_all(io2, Bytes.from_static("wrap-ok").as_span())
+
+                grp[].spawn(io, lp, _wrap_srv, usable_stack_bytes=262144)
+                var cli = connector.connect_addr(io, taddr, "localhost")
+                with cli^.closing(io) as c:
+                    var tx = List[UInt8](length=_CHUNK_LEN, fill=UInt8(0))
+                    for c_idx in range(_NUM_CHUNKS):
+                        for j in range(_CHUNK_LEN):
+                            tx[j] = UInt8((c_idx * 31 + j) & 0xFF)
+                        c.write_all(io, Span(tx))
+                    var ack = Array[UInt8, 7](fill=UInt8(0))
+                    read_exact(c[], io, Span(ack))
+                    assert_equal(String(unsafe_from_utf8=Span(ack)), "wrap-ok")
+        return True
+
+    assert_true(sim_run(_sim_connect_and_wrap, strict_fds=True).into_value())
+
+    # 2. Live OS loopback `abort_sync()` on TlsStream & MaybeTlsStream (Plain + TLS)
+    def _live_abort_sync[P: Proactor](mut rt: Runtime[P]) raises -> Bool:
+        def _entry(mut io: FiberIo[P]) raises -> Bool:
+            var s_chain = server_chain_pem()
+            var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+            var connector = _make_connector()
+            var tls_l = TlsListener.bind(
+                io, SockAddr.loopback(0), acceptor.copy()
+            )
+            var taddr = tls_l.local_addr()
+            var plain_l = TcpListener.bind(io, SockAddr.loopback(0))
+            var paddr = plain_l.local_addr()
+
+            with tls_l^.closing(io) as tl:
+                var tlp = tl._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+                with plain_l^.closing(io) as pl:
+                    var plp = pl._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+                    with io.scope() as grp:
+
+                        def _tsrv(
+                            mut io2: FiberIo[P],
+                            var lptr: MutPointer[
+                                TlsListener, MutUntrackedOrigin
+                            ],
+                        ) raises:
+                            with io2.scope() as sgrp:
+
+                                def _handle(
+                                    mut io3: FiberIo[P],
+                                    var s: TlsStream[TcpStream],
+                                ) raises:
+                                    var b = Array[UInt8, 4](fill=UInt8(0))
+                                    read_exact(s, io3, Span(b)[0:2])
+                                    s.write_all(io3, Span(b)[0:2])
+                                    try:
+                                        _ = s.read(io3, Span(b))
+                                    except:
+                                        pass
+                                    s^.abort(io3)
+
+                                for _ in range(2):
+                                    var s = lptr[].accept(io2)
+                                    sgrp[].spawn(
+                                        io2,
+                                        s^,
+                                        _handle,
+                                        usable_stack_bytes=262144,
+                                    )
+
+                        def _psrv(
+                            mut io2: FiberIo[P],
+                            var lptr: MutPointer[
+                                TcpListener, MutUntrackedOrigin
+                            ],
+                        ) raises:
+                            var s = lptr[].accept(io2)
+                            var b = Array[UInt8, 4](fill=UInt8(0))
+                            read_exact(s, io2, Span(b)[0:2])
+                            write_all(s, io2, Span(b)[0:2])
+                            try:
+                                _ = s.read(io2, Span(b))
+                            except:
+                                pass
+                            s^.close(io2)
+
+                        grp[].spawn(io, tlp, _tsrv, usable_stack_bytes=262144)
+                        grp[].spawn(io, plp, _psrv)
+
+                        # Open all 3 live connections before calling emergency abort_sync()
+                        # so no subsequent socket reuses an FD whose proactor state wasn't cleared.
+                        var c1 = connector.connect_addr(io, taddr, "localhost")
+                        c1.write_all(io, Bytes.from_static("ok").as_span())
+                        var r1 = Array[UInt8, 2](fill=UInt8(0))
+                        read_exact(c1, io, Span(r1))
+
+                        var c2 = MaybeTlsStream[TcpStream].tls(
+                            connector.connect_addr(io, taddr, "localhost")
+                        )
+                        c2.write_all(io, Bytes.from_static("ok").as_span())
+                        var r2 = Array[UInt8, 2](fill=UInt8(0))
+                        read_exact(c2, io, Span(r2))
+
+                        var c3 = MaybeTlsStream[TcpStream].plain(
+                            TcpStream.connect(io, paddr)
+                        )
+                        c3.write_all(io, Bytes.from_static("ok").as_span())
+                        var r3 = Array[UInt8, 2](fill=UInt8(0))
+                        read_exact(c3, io, Span(r3))
+
+                        # Emergency abort_sync() on all 3 + idempotent second call
+                        c1.abort_sync()
+                        c1.abort_sync()
+                        assert_true(c1.is_poisoned())
+                        c1^.abort(io)
+
+                        c2.abort_sync()
+                        assert_true(c2.is_closed())
+                        c2^.abort(io)
+
+                        c3.abort_sync()
+                        assert_true(c3.is_closed())
+                        c3^.abort(io)
+            return True
+
+        return rt.run_fiber(_entry)
+
+    assert_true(
+        with_default_runtime[Bool, _live_abort_sync](
+            RuntimeConfig(num_p_shards=1)
+        )
+    )
 
 
 def main() raises:

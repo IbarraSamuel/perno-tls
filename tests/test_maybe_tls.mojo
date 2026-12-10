@@ -1,3 +1,5 @@
+from std.collections import Array, List
+from std.ffi import c_size_t
 from std.memory import MutPointer
 from std.sys import size_of
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
@@ -6,6 +8,7 @@ from perno import (
     Duration,
     FiberIo,
     IoError,
+    RuntimeConfig,
     SockAddr,
     StopSource,
     TcpListener,
@@ -13,10 +16,19 @@ from perno import (
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
-from perno.io.stream import AsyncRead, AsyncWrite, read_exact
+from perno.io.stream import AsyncRead, AsyncWrite, MemStream, read_exact
 from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
 from perno.io.traits import Io
 from perno.proactor import SimProactor
+from perno.spi import (
+    AsyncClose,
+    AsyncWriteVectored,
+    Proactor,
+    Runtime,
+    SplittableStream,
+    iovec,
+    with_default_runtime,
+)
 from perno_tls import (
     CertKeyPair,
     MaybeTlsReadHalf,
@@ -28,8 +40,11 @@ from perno_tls import (
     TlsConnector,
     TlsError,
     TlsListener,
+    TlsReadHalf,
     TlsServerConfig,
+    TlsStream,
     TlsVersion,
+    TlsWriteHalf,
 )
 from tests.support.test_certs import (
     CA_CERT_PEM,
@@ -185,7 +200,7 @@ def test_maybe_tls_split_reunite_and_mismatch() raises:
                         for _ in range(2):
                             var sock = lptr[].accept(io2)
                             var ms = MaybeTlsStream[TcpStream].plain(sock^)
-                            var rh, wh = ms^.into_split()
+                            var rh, wh = ms^.into_split(io2)
                             var buf = Array[UInt8, 16](fill=UInt8(0))
                             var n = 0
                             var got_err = False
@@ -209,7 +224,7 @@ def test_maybe_tls_split_reunite_and_mismatch() raises:
                         for _ in range(2):
                             var ts = lptr[].accept(io2)
                             var ms = MaybeTlsStream[TcpStream].tls(ts^)
-                            var rh, wh = ms^.into_split()
+                            var rh, wh = ms^.into_split(io2)
                             var buf = Array[UInt8, 16](fill=UInt8(0))
                             var n = 0
                             var got_err = False
@@ -233,7 +248,7 @@ def test_maybe_tls_split_reunite_and_mismatch() raises:
                     var pc1 = MaybeTlsStream[TcpStream].plain(
                         TcpStream.connect(io, plain_addr)
                     )
-                    var pr1, pw1 = pc1^.into_split()
+                    var pr1, pw1 = pc1^.into_split(io)
                     pw1.write_all(io, Bytes.from_static("hi-p").as_span())
                     var pb = Array[UInt8, 8](fill=UInt8(0))
                     read_exact(pr1, io, Span(pb)[0:4])
@@ -243,7 +258,7 @@ def test_maybe_tls_split_reunite_and_mismatch() raises:
                     var tc1 = MaybeTlsStream[TcpStream].tls(
                         connector.connect_addr(io, tls_addr, "localhost")
                     )
-                    var tr1, tw1 = tc1^.into_split()
+                    var tr1, tw1 = tc1^.into_split(io)
                     tw1.write_all(io, Bytes.from_static("hi-t").as_span())
                     var tb = Array[UInt8, 8](fill=UInt8(0))
                     read_exact(tr1, io, Span(tb)[0:4])
@@ -257,8 +272,8 @@ def test_maybe_tls_split_reunite_and_mismatch() raises:
                     var tc2 = MaybeTlsStream[TcpStream].tls(
                         connector.connect_addr(io, tls_addr, "localhost")
                     )
-                    var pr2, pw2 = pc2^.into_split()
-                    var tr2, tw2 = tc2^.into_split()
+                    var pr2, pw2 = pc2^.into_split(io)
+                    var tr2, tw2 = tc2^.into_split(io)
 
                     var mismatch = False
                     try:
@@ -403,7 +418,7 @@ def test_maybe_tls_accessors_read_write_with_and_conditional_deinit() raises:
                 assert_equal(ct.peer_addr(io).port(), taddr.port())
                 _ = ct.local_addr(io)
 
-                var rh, wh = ct^.into_split()
+                var rh, wh = ct^.into_split(io)
                 with rh^.closing(io) as r:
                     with wh^.closing(io) as w:
                         assert_equal(r.selected_alpn().value(), "http/1.1")
@@ -426,6 +441,273 @@ def test_maybe_tls_accessors_read_write_with_and_conditional_deinit() raises:
         return True
 
     assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def test_maybe_tls_plain_write_chain_writev_timeout_cancel_and_traits() raises:
+    # Verify Wave 2 standardized trait conformances across all stream/half/listener types
+    comptime assert conforms_to(TlsStream[TcpStream], AsyncClose)
+    comptime assert conforms_to(TlsStream[TcpStream], AsyncWriteVectored)
+    comptime assert conforms_to(TlsStream[TcpStream], SplittableStream)
+    comptime assert not conforms_to(TlsStream[MemStream], SplittableStream)
+    comptime assert conforms_to(
+        TlsReadHalf[OwnedReadHalf, OwnedWriteHalf], AsyncClose
+    )
+    comptime assert conforms_to(
+        TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf], AsyncClose
+    )
+    comptime assert conforms_to(
+        TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf], AsyncWriteVectored
+    )
+    comptime assert conforms_to(TlsListener, AsyncClose)
+    comptime assert conforms_to(MaybeTlsStream[TcpStream], AsyncClose)
+    comptime assert conforms_to(MaybeTlsStream[TcpStream], AsyncWriteVectored)
+    comptime assert conforms_to(MaybeTlsStream[TcpStream], SplittableStream)
+    comptime assert not conforms_to(MaybeTlsStream[MemStream], SplittableStream)
+    comptime assert conforms_to(
+        MaybeTlsReadHalf[OwnedReadHalf, OwnedWriteHalf], AsyncClose
+    )
+    comptime assert conforms_to(
+        MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf], AsyncClose
+    )
+    comptime assert conforms_to(
+        MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf], AsyncWriteVectored
+    )
+
+    def _run_plain_writev[P: Proactor](mut io: FiberIo[P]) raises -> Bool:
+        # Build a 20-segment chain (> 16 iovecs) to exercise multi-batch writev
+        var expected = List[UInt8]()
+        var ch1 = BufChain()
+        var ch2 = BufChain()
+        for i in range(20):
+            var seg = List[UInt8](length=128, fill=UInt8(0x41 + (i % 26)))
+            for b in seg:
+                expected.append(b)
+            var bs = Bytes.copy_from(Span(seg))
+            ch1.push(bs.copy())
+            ch2.push(bs^)
+        var expected_len = len(expected)
+
+        var plain_l = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = plain_l.local_addr()
+        with plain_l^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[P],
+                    var lptr: MutPointer[TcpListener, MutUntrackedOrigin],
+                ) raises {imm expected_len}:
+                    # Conn 1: full stream echo (20-seg write_chain + 2-iovec write_vectored)
+                    var s1 = lptr[].accept(io2)
+                    var m1 = MaybeTlsStream[TcpStream].plain(s1^)
+                    with m1^.closing(io2) as ms:
+                        var rx = List[UInt8](
+                            length=expected_len + 10, fill=UInt8(0)
+                        )
+                        read_exact(ms[], io2, Span(rx))
+                        ms.write_all(io2, Span(rx))
+
+                    # Conn 2: split half echo (20-seg write_chain + 2-iovec write_vectored)
+                    var s2 = lptr[].accept(io2)
+                    var m2 = MaybeTlsStream[TcpStream].plain(s2^)
+                    var rh, wh = m2^.into_split(io2)
+                    with rh^.closing(io2) as r:
+                        with wh^.closing(io2) as w:
+                            var rx2 = List[UInt8](
+                                length=expected_len + 10, fill=UInt8(0)
+                            )
+                            read_exact(r[], io2, Span(rx2))
+                            w.write_all(io2, Span(rx2))
+
+                grp[].spawn(io, lp, _srv)
+
+                # 1. Plain MaybeTlsStream: write_chain_with (writev) + StopToken + write_vectored
+                var c1 = MaybeTlsStream[TcpStream].plain(
+                    TcpStream.connect(io, addr)
+                )
+                with c1^.closing(io) as c:
+                    var stop_src = StopSource()
+                    _ = stop_src.request_stop(io.worker())
+                    var stopped = False
+                    try:
+                        _ = c.write_chain_with(
+                            io,
+                            ch1,
+                            timeout=Optional(Duration.secs(2)),
+                            stop_token=stop_src.token(),
+                        )
+                    except err:
+                        stopped = err == IoError.STOPPED
+                    assert_true(stopped)
+                    assert_equal(len(ch1), expected_len)
+
+                    var wrote = c.write_chain_with(
+                        io, ch1, timeout=Optional(Duration.secs(5))
+                    )
+                    assert_equal(wrote, expected_len)
+                    assert_true(ch1.is_empty())
+
+                    # 2-iovec write_vectored
+                    var p1 = Bytes.from_static("hello")
+                    var p2 = Bytes.from_static("world")
+                    var iovs = Array[iovec, 2](fill=iovec())
+                    iovs[0] = iovec(
+                        Optional(
+                            p1.as_span()
+                            .unsafe_ptr()
+                            .unsafe_mut_cast[True]()
+                            .unsafe_bitcast[NoneType]()
+                            .unsafe_origin_cast[MutUntrackedOrigin]()
+                        ),
+                        c_size_t(5),
+                    )
+                    iovs[1] = iovec(
+                        Optional(
+                            p2.as_span()
+                            .unsafe_ptr()
+                            .unsafe_mut_cast[True]()
+                            .unsafe_bitcast[NoneType]()
+                            .unsafe_origin_cast[MutUntrackedOrigin]()
+                        ),
+                        c_size_t(5),
+                    )
+                    var v_total = 0
+                    while v_total < 10:
+                        var vn = c.write_vectored(io, Span(iovs))
+                        v_total += vn
+                        if v_total < 10:
+                            # Advance remaining slice for short-write resilience
+                            if v_total < 5:
+                                iovs[0] = iovec(
+                                    Optional(
+                                        p1.as_span()
+                                        .unsafe_ptr()
+                                        .unsafe_offset(v_total)
+                                        .unsafe_mut_cast[True]()
+                                        .unsafe_bitcast[NoneType]()
+                                        .unsafe_origin_cast[
+                                            MutUntrackedOrigin
+                                        ]()
+                                    ),
+                                    c_size_t(5 - v_total),
+                                )
+                            else:
+                                iovs[0] = iovec()
+                                iovs[1] = iovec(
+                                    Optional(
+                                        p2.as_span()
+                                        .unsafe_ptr()
+                                        .unsafe_offset(v_total - 5)
+                                        .unsafe_mut_cast[True]()
+                                        .unsafe_bitcast[NoneType]()
+                                        .unsafe_origin_cast[
+                                            MutUntrackedOrigin
+                                        ]()
+                                    ),
+                                    c_size_t(10 - v_total),
+                                )
+                    assert_equal(v_total, 10)
+
+                    var got = List[UInt8](
+                        length=expected_len + 10, fill=UInt8(0)
+                    )
+                    read_exact(c[], io, Span(got))
+                    for i in range(expected_len):
+                        assert_equal(got[i], expected[i])
+                    assert_equal(
+                        String(
+                            unsafe_from_utf8=Span(got)[
+                                expected_len : expected_len + 10
+                            ]
+                        ),
+                        "helloworld",
+                    )
+
+                # 2. Plain MaybeTlsWriteHalf: write_chain_with (writev) + StopToken + write_vectored
+                var c2 = MaybeTlsStream[TcpStream].plain(
+                    TcpStream.connect(io, addr)
+                )
+                var cr, cw = c2^.into_split(io)
+                with cr^.closing(io) as r:
+                    with cw^.closing(io) as w:
+                        var stop_src2 = StopSource()
+                        _ = stop_src2.request_stop(io.worker())
+                        var stopped2 = False
+                        try:
+                            _ = w.write_chain_with(
+                                io,
+                                ch2,
+                                timeout=Optional(Duration.secs(2)),
+                                stop_token=stop_src2.token(),
+                            )
+                        except err:
+                            stopped2 = err == IoError.STOPPED
+                        assert_true(stopped2)
+                        assert_equal(len(ch2), expected_len)
+
+                        var wrote2 = w.write_chain_with(
+                            io, ch2, timeout=Optional(Duration.secs(5))
+                        )
+                        assert_equal(wrote2, expected_len)
+                        assert_true(ch2.is_empty())
+
+                        var tail = Bytes.from_static("SPLIT-VEC!")
+                        var vi = Array[iovec, 1](fill=iovec())
+                        vi[0] = iovec(
+                            Optional(
+                                tail.as_span()
+                                .unsafe_ptr()
+                                .unsafe_mut_cast[True]()
+                                .unsafe_bitcast[NoneType]()
+                                .unsafe_origin_cast[MutUntrackedOrigin]()
+                            ),
+                            c_size_t(10),
+                        )
+                        var vw = 0
+                        while vw < 10:
+                            var vn = w.write_vectored(io, Span(vi))
+                            vw += vn
+                            if vw < 10:
+                                vi[0] = iovec(
+                                    Optional(
+                                        tail.as_span()
+                                        .unsafe_ptr()
+                                        .unsafe_offset(vw)
+                                        .unsafe_mut_cast[True]()
+                                        .unsafe_bitcast[NoneType]()
+                                        .unsafe_origin_cast[
+                                            MutUntrackedOrigin
+                                        ]()
+                                    ),
+                                    c_size_t(10 - vw),
+                                )
+
+                        var got2 = List[UInt8](
+                            length=expected_len + 10, fill=UInt8(0)
+                        )
+                        read_exact(r[], io, Span(got2))
+                        for i in range(expected_len):
+                            assert_equal(got2[i], expected[i])
+                        assert_equal(
+                            String(
+                                unsafe_from_utf8=Span(got2)[
+                                    expected_len : expected_len + 10
+                                ]
+                            ),
+                            "SPLIT-VEC!",
+                        )
+        return True
+
+    assert_true(
+        sim_run(_run_plain_writev[SimProactor], strict_fds=True).into_value()
+    )
+
+    def _run_live[P: Proactor](mut rt: Runtime[P]) raises -> Bool:
+        return rt.run_fiber(_run_plain_writev[P])
+
+    assert_true(
+        with_default_runtime[Bool, _run_live](RuntimeConfig(num_p_shards=1))
+    )
 
 
 def main() raises:

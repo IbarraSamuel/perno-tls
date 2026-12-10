@@ -319,7 +319,7 @@ def test_dst_concurrent_split_duplex_and_key_update() raises:
                     var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
                 ) raises:
                     var st = lptr[].accept(io2)
-                    var rh, wh = st^.into_split()
+                    var rh, wh = st^.into_split(io2)
                     with io2.scope() as sgrp:
 
                         def _srv_writer(
@@ -358,7 +358,7 @@ def test_dst_concurrent_split_duplex_and_key_update() raises:
                 grp[].spawn(io, lp, _server_task, usable_stack_bytes=262144)
 
                 var cli = connector.connect_addr(io, addr, "localhost")
-                var cr, cw = cli^.into_split()
+                var cr, cw = cli^.into_split(io)
                 with io.scope() as cgrp:
 
                     def _cli_writer(
@@ -631,6 +631,100 @@ def test_dst_cancel_timeout_poison_and_abort() raises:
         tls_pc^.abort(io)
         _ = pc_stop
         _ = s_sess^
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def test_dst_long_idle_tls13_ticket_clock_refresh() raises:
+    """Verifies `ClientSslExData.now_ns` refresh before `read_plaintext`/`probe_idle_healthy`.
+
+    A client connects at t=0 with a 5s SessionCache TTL, stays idle for 8s
+    (> 5s TTL), then receives the server's TLS 1.3 NewSessionTicket at t=8s.
+    With the clock refreshed at ticket receipt, expires_at = 8 + 5 = 13s, so
+    conn 2 at t=9s MUST resume, and conn 3 at t=15s (> 13s) MUST NOT resume.
+    """
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var chain = server_chain_pem()
+        var acceptor = _acceptor_from_pem(
+            chain, SERVER_KEY_PEM, preset=TlsProtocolPreset.TLS_1_3_ONLY
+        )
+        var connector = _hermetic_connector(
+            preset=TlsProtocolPreset.TLS_1_3_ONLY,
+            cache_ttl=Duration.secs(5),
+            cache_max=16,
+        )
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var lp = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lptr: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    # Conn 1: handshake at t=0, hold open while client sleeps 8s
+                    var s1 = lptr[].accept(io2)
+                    with s1^.closing(io2) as srv1:
+                        var b1 = Array[UInt8, 8](fill=UInt8(0))
+                        var n1 = srv1.read(io2, Span(b1))
+                        if n1 > 0:
+                            srv1.write_all(io2, Span(b1)[0:n1])
+                    # Conn 2 (t=9s) and Conn 3 (t=15s)
+                    for _ in range(2):
+                        var s = lptr[].accept(io2)
+                        with s^.closing(io2) as srv:
+                            var b = Array[UInt8, 8](fill=UInt8(0))
+                            var n = srv.read(io2, Span(b))
+                            if n > 0:
+                                srv.write_all(io2, Span(b)[0:n])
+
+                grp[].spawn(io, lp, _srv, usable_stack_bytes=262144)
+
+                # Conn 1 at t=0: handshake completes; sleep 8s (> 5s TTL) before reading ticket
+                var c1 = connector.connect_addr(io, addr, "localhost")
+                with c1^.closing(io) as s1:
+                    assert_false(s1.is_resumed())
+                    io.sleep(Duration.secs(8))
+                    # Absorbs TLS 1.3 NewSessionTicket at t=8s with refreshed clock (expires t=13s)
+                    assert_true(s1.probe_idle_healthy(io))
+                    s1.write_all(io, Bytes.from_static("ping").as_span())
+                    var rx1 = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(s1[], io, Span(rx1)[0:4])
+                    assert_equal(
+                        String(unsafe_from_utf8=Span(rx1)[0:4]), "ping"
+                    )
+                assert_equal(connector.cache_len(), 1)
+
+                # Conn 2 at t=9s (> 5s after t=0, < 13s refreshed expiry): MUST resume!
+                io.sleep(Duration.secs(1))
+                var c2 = connector.connect_addr(io, addr, "localhost")
+                with c2^.closing(io) as s2:
+                    assert_true(
+                        s2.is_resumed(),
+                        (
+                            "Late TLS 1.3 NewSessionTicket after long idle"
+                            " must refresh SessionCache TTL clock"
+                        ),
+                    )
+                    s2.write_all(io, Bytes.from_static("ok").as_span())
+                    var rx2 = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(s2[], io, Span(rx2)[0:2])
+
+                # Conn 3 at t=15s (> 13s refreshed expiry): MUST NOT resume
+                io.sleep(Duration.secs(6))
+                var c3 = connector.connect_addr(io, addr, "localhost")
+                with c3^.closing(io) as s3:
+                    assert_false(s3.is_resumed())
+                    s3.write_all(io, Bytes.from_static("no").as_span())
+                    var rx3 = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(s3[], io, Span(rx3)[0:2])
         return True
 
     assert_true(sim_run(_entry, strict_fds=True).into_value())

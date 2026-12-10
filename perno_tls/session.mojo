@@ -17,13 +17,8 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.reflection import reflect
 
-from perno.core.traits import Send
-from perno.fiber.executor import FiberIo
-from perno.io.traits import Io, ProactorIo
-from perno.mem.clock import WallClock
-from perno.proactor.sim import SimProactor
+from perno.spi import Io, Send, WallClock
 from perno_tls._compat import forget_deinit
 from perno_tls.backend.`trait` import BioHandle, SslCtxHandle, SslHandle
 from perno_tls.backend.openssl3 import OpenSsl3Backend
@@ -81,50 +76,13 @@ comptime _SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL: Int32 = 1120
 
 
 @inline(.always)
-def _tls_wall_now_secs(mut io: FiberIo[SimProactor]) -> Int64:
-    """Reads `SimProactor.wall_now_ns()` directly on `FiberIo[SimProactor]`."""
-    return io.proactor_ptr()[].wall_now_ns() // 1_000_000_000
-
-
-@inline(.always)
-def _tls_wall_now_secs[
-    origin: MutOrigin
-](mut io: ProactorIo[origin=origin, P=SimProactor]) -> Int64:
-    """Reads `SimProactor.wall_now_ns()` directly on `ProactorIo[P=SimProactor]`.
-    """
-    return io.proactor_ptr()[].wall_now_ns() // 1_000_000_000
-
-
-@inline(.always)
 def _tls_wall_now_secs[I: Io](mut io: I) -> Int64:
-    """Reads simulated wall clock on `SimProactor` or OS `WallClock` otherwise.
+    """Reads unified Unix epoch wall-clock seconds via `io.io_wall_now_ns()`.
+
+    Works identically across all OS proactors, `AnyIo`, custom `Io` wrappers,
+    and `SimProactor` virtual wall clocks.
     """
-    comptime if I == FiberIo[SimProactor]:
-        return (
-            Pointer(to=io)
-            .unsafe_bitcast[FiberIo[SimProactor]]()[]
-            .proactor_ptr()[]
-            .wall_now_ns()
-            // 1_000_000_000
-        )
-    elif reflect[I].base_name() == "ProactorIo":
-        if io.io_is_simulated():
-            return (
-                Pointer(to=io)
-                .unsafe_bitcast[
-                    ProactorIo[origin=MutUntrackedOrigin, P=SimProactor]
-                ]()[]
-                .proactor_ptr()[]
-                .wall_now_ns()
-                // 1_000_000_000
-            )
-        return Int64(WallClock.now_unix_secs())
-    else:
-        if io.io_is_simulated():
-            return (
-                1_700_000_000_000_000_000 + Int64(io.io_now_ns())
-            ) // 1_000_000_000
-        return Int64(WallClock.now_unix_secs())
+    return Int64(io.io_wall_now_ns() // UInt64(1_000_000_000))
 
 
 @inline(.always)
@@ -799,6 +757,19 @@ struct TlsSession(Deinitable, Movable):
         """Deterministically releases `SSL*`, `BIO*`, and `SSL_CTX` snapshot refs immediately.
         """
         self._free_resources()
+
+    @inline(.always)
+    def has_session_cache(self) -> Bool:
+        """Returns `True` if this client session attaches `ClientSslExData` for `SessionCache`.
+        """
+        return Bool(self._client_ex)
+
+    @inline(.always)
+    def refresh_cache_clock(mut self, now_ns: UInt64):
+        """Refreshes `ClientSslExData.now_ns` so late TLS 1.3 `NewSessionTicket` arrivals record a fresh TTL.
+        """
+        if case .some(cex) = self._client_ex:
+            cex[].now_ns = now_ns
 
     @staticmethod
     def new_server_raw(

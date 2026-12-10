@@ -11,38 +11,11 @@ from std.memory import (
     dealloc,
 )
 
-from perno.core.traits import Send, Sync
-from perno.sys.arch import cpu_relax
+from perno.spi import Send, SpinLock, Sync
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.config import SessionCacheConfig, SessionCacheMode
 from perno_tls.error import TlsError
 from perno_tls.ffi.openssl3 import Opaque, OpenSslLib
-
-
-struct _CacheSpinLock(Defaultable, not Movable):
-    """Tiny spinlock used only for `SessionCacheMode.SHARED` metadata + refcount updates.
-    """
-
-    var _locked: Atomic[UInt8]
-
-    @inline(.always)
-    def __init__(out self):
-        self._locked = Atomic[UInt8](UInt8(0))
-
-    @inline(.always)
-    def lock(mut self):
-        while True:
-            var expected: UInt8 = 0
-            if self._locked.compare_exchange[
-                success_ordering=.acquire, failure_ordering=.relaxed
-            ](expected, UInt8(1)):
-                return
-            while self._locked.load[ordering=.relaxed]() != 0:
-                cpu_relax()
-
-    @inline(.always)
-    def unlock(mut self):
-        self._locked.store[ordering=.release](UInt8(0))
 
 
 def make_session_cache_key(
@@ -89,7 +62,7 @@ struct SessionCacheState(Deinitable, not Movable):
 
     var _backend: OpenSsl3Backend
     var _config: SessionCacheConfig
-    var _lock: _CacheSpinLock
+    var _lock: SpinLock
     var _nodes: List[_CacheNode]
     var _free_slots: List[Int]
     var _index: Dict[String, Int]
@@ -103,8 +76,8 @@ struct SessionCacheState(Deinitable, not Movable):
         var backend: OpenSsl3Backend,
         config: SessionCacheConfig,
     ):
-        def _init_spin() -> _CacheSpinLock:
-            return _CacheSpinLock()
+        def _init_spin() -> SpinLock:
+            return SpinLock()
 
         Pointer(to=ptr[]._backend).unsafe_write(backend^)
         Pointer(to=ptr[]._config).unsafe_write(config)
@@ -121,7 +94,7 @@ struct SessionCacheState(Deinitable, not Movable):
     ):
         self._backend = backend^
         self._config = config
-        self._lock = _CacheSpinLock()
+        self._lock = SpinLock()
         self._nodes = List[_CacheNode]()
         self._free_slots = List[Int]()
         self._index = Dict[String, Int]()

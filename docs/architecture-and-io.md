@@ -63,9 +63,9 @@ Because `BIO_nread0` returns a contiguous slice up to the internal ring wraparou
 
 ---
 
-## 4. Full-Duplex Split (`into_split()`) & `LocalMutex` Ordering
+## 4. Full-Duplex Split (`into_split(io)`) & `LocalMutex` Ordering
 
-After handshake completion, call `tls_stream^.into_split()` on a `TlsStream[TcpStream]` (or any `S: SplittableStream`) to obtain concurrent `(TlsReadHalf, TlsWriteHalf)`:
+After handshake completion, call `tls_stream^.into_split(io)` on a `TlsStream[TcpStream]` (or any `S: SplittableStream`) to obtain concurrent `(TlsReadHalf, TlsWriteHalf)`:
 
 - **No lock across `read_half` yields**: `TlsReadHalf.read_with` invokes synchronous `SSL_read` and checks whether `net_pending()` grew or `SSL_ERROR_WANT_WRITE` occurred. **Only** when `SSL_read` itself emits outbound control records (e.g., a TLS 1.3 `KeyUpdate` response or alert) does `TlsReadHalf` acquire `LocalMutex` to flush `wbio -> write_half`. When `SSL_ERROR_WANT_READ` occurs, `read_half.read` yields with **zero mutexes held**.
 - **Strict record sequence order**: `TlsWriteHalf` acquires `LocalMutex` around `SSL_write` + `wbio -> write_half` flushes so application writes and `TlsReadHalf`-emitted control records never interleave out of sequence.
@@ -75,7 +75,7 @@ After handshake completion, call `tls_stream^.into_split()` on a `TlsStream[TcpS
 
 ## 5. `MaybeTlsStream[S]` (`perno-http` Bridge)
 
-`MaybeTlsStream[S]` is a zero-vtable tagged union (`Plain(S) | Tls(TlsStream[S])`) keeping `size_of[MaybeTlsStream[TcpStream]]() < 512` bytes while forwarding `AsyncRead`, `AsyncWrite`, `write_chain`, `closing(io)`, `into_split()`, `reunite()`, `last_tls_error()`, and `connection_info()`:
+`MaybeTlsStream[S]` is a zero-vtable tagged union (`Plain(S) | Tls(TlsStream[S])`) keeping `size_of[MaybeTlsStream[TcpStream]]() < 512` bytes while forwarding `AsyncRead`, `AsyncWrite`, `AsyncWriteVectored`, `AsyncClose`, `write_chain`, `closing(io)`, `into_split(io)`, `reunite()`, `probe_idle_healthy(io)`, `abort_sync()`, `last_tls_error()`, and `connection_info()`:
 
 ```mojo
 from std.sys import size_of
