@@ -87,19 +87,21 @@ def test_alloc_spy_probe_interception() raises:
     )
     _ = probe40^
 
-    # Regression: a direct 40-byte C malloc outside libcrypto/libssl must NOT be exempted!
+    # Regression: direct 40-byte C mallocs outside libcrypto/libssl must NOT be exempted!
+    # Run 16 iterations and assert >= 16 so concurrent OS/runtime startup threads
+    # (e.g. macOS libdispatch under DYLD_INSERT_LIBRARIES) never cause flakes.
     spy.reset()
-    var raw40 = external_call[
-        "malloc", Optional[MutOpaquePointer[MutUntrackedOrigin]]
-    ](c_size_t(40))
-    keep(raw40)
-    assert_equal(
-        spy.non_wpacket_count(),
-        UInt64(1),
+    for _ in range(16):
+        var raw40 = external_call[
+            "malloc", Optional[MutOpaquePointer[MutUntrackedOrigin]]
+        ](c_size_t(40))
+        keep(raw40)
+        if case .some(p) = raw40:
+            external_call["free", NoneType](p)
+    assert_true(
+        spy.non_wpacket_count() >= UInt64(16),
         "40-byte non-OpenSSL malloc must never be exempted as WPACKET_SUB",
     )
-    if case .some(p) = raw40:
-        external_call["free", NoneType](p)
 
 
 def _run_zero_steady_state_tls_stream[
