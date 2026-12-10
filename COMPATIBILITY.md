@@ -48,11 +48,12 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 | **Protocol Versions** | TLS 1.2 + TLS 1.3 enabled (`TLS 1.3` preferred; `TlsProtocolPreset.DEFAULT`) | `TlsProtocolPreset.TLS_1_3_ONLY`, or explicit `min_version` / `max_version` (`TlsVersion.TLS_1_2` / `TLS_1_3`) |
 | **TLS 1.2 Ciphers** | ECDHE + AEAD-only (`ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305`) — **never** OpenSSL `DEFAULT` | `TlsConfig.tls12_cipher_list` |
 | **TLS 1.3 Ciphersuites** | `TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256` | `TlsConfig.tls13_ciphersuites` |
-| **Hardening Options** | `SSL_OP_NO_COMPRESSION \| SSL_OP_NO_RENEGOTIATION` on all contexts; `SSL_OP_CIPHER_SERVER_PREFERENCE` on server contexts | Always enforced |
-| **Client Verification** | `TlsVerifyMode.FULL` (`SSL_VERIFY_PEER` + strict DNS hostname or IP SAN verification via `X509_VERIFY_PARAM_set1_host` / `set1_ip_asc` + SNI for DNS names only) | `CA_ONLY_NO_HOSTNAME`, `INSECURE_SKIP_VERIFY` |
-| **Trust Store** | System roots (`SSL_CERT_FILE`/`SSL_CERT_DIR` + `SSL_CTX_set_default_verify_paths` + conda/OS PEM bundle probes; fails with `TRUST_STORE_EMPTY` if 0 anchors) | Explicit `RootCertStore` (in-memory PEM/DER, **skips all OS/env probes** for 100% hermetic DST) |
+| **Hardening Options** | `SSL_OP_NO_COMPRESSION \| SSL_OP_NO_RENEGOTIATION` on all contexts; `SSL_OP_CIPHER_SERVER_PREFERENCE` and `SSL_SESS_CACHE_OFF` on server contexts | Always enforced (`strict_sni=True` rejects both unrecognized and missing SNI) |
+| **Client Verification** | `TlsVerifyMode.FULL` (`SSL_VERIFY_PEER` + strict DNS hostname or IP SAN verification via `X509_VERIFY_PARAM_set1_host` / `set1_ip_asc` + `SockAddr.is_ip_literal` SNI suppression for IP literals) | `CA_ONLY_NO_HOSTNAME`, `INSECURE_SKIP_VERIFY` |
+| **Trust Store** | System roots (`SSL_CERT_FILE` / `SSL_CERT_DIR` + `SSL_CTX_set_default_verify_paths` + conda/OS PEM bundle probes; fails with `TRUST_STORE_EMPTY` if 0 anchors) | Explicit `RootCertStore` (in-memory PEM/DER, **skips all OS/env probes** for 100% hermetic DST) |
 | **Unclean EOF** | Treated as `TlsError.UNEXPECTED_EOF` (`IoError.CONNABORTED`) | `TlsConfig(ignore_unexpected_eof=True)` (`SSL_OP_IGNORE_UNEXPECTED_EOF`) |
-| **BIO Ring Size** | `32_768` bytes (`32 KiB`) per direction (`BIO_new_bio_pair`); `SSL_MODE_RELEASE_BUFFERS` off | `bio_buf_size >= 18_432`, `release_buffers: Bool = False` |
+| **Timeouts & Shutdown** | `TlsStream.io_timeout = None` after accept/connect (decoupled from `handshake_timeout`); `close()` calls `shutdown_write` and bounds `wait_for_peer_close_notify=True` to `5s` (`DEFAULT_CLOSE_NOTIFY_TIMEOUT`) | Explicit per-op `read_with`/`write_with`/`write_chain_with` timeouts, `set_io_timeout(...)`, or `close(io, close_timeout)` |
+| **BIO Ring Size** | `32_768` bytes (`32 KiB`) per direction (`BIO_new_bio_pair`, 2-iovec `writev` wraparound); `SSL_MODE_RELEASE_BUFFERS` off | `bio_buf_size >= 18_432`, `release_buffers: Bool = False` |
 
 ---
 
@@ -75,14 +76,14 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 
 | Feature | Status | Notes |
 | :--- | :---: | :--- |
-| OpenSSL 3.x `OwnedDLHandle` SONAME backend (`TlsBackend` / `OpenSsl3Backend`) | **v0.1** | Explicit `OSSL_LIB_CTX`, cached function pointers, zero C macros |
-| TLS 1.2 + TLS 1.3, `TLS_1_3_ONLY`, ECDHE+AEAD policy, strict hostname/IP SAN check | **v0.1** | `SSL_OP_NO_COMPRESSION \| SSL_OP_NO_RENEGOTIATION` |
-| In-memory & file `CertKeyPair`, hermetic `RootCertStore`, fallback OS/conda probes | **v0.1** | Zero private-key byte retention after `EVP_PKEY` load |
+| OpenSSL 3.x `OwnedDLHandle` SONAME backend (`TlsBackend` / `OpenSsl3Backend.shared()`) | **v0.1** | Explicit `OSSL_LIB_CTX`, `_ex` libctx key loaders, cached function pointers, zero C macros |
+| TLS 1.2 + TLS 1.3, `TLS_1_3_ONLY`, ECDHE+AEAD policy, strict hostname/IP SAN check | **v0.1** | `SSL_OP_NO_COMPRESSION \| SSL_OP_NO_RENEGOTIATION`, `SSL_SESS_CACHE_OFF` on servers |
+| In-memory & file `CertKeyPair`, hermetic `RootCertStore`, fallback OS/conda + `SSL_CERT_DIR` probes | **v0.1** | Zero private-key byte retention after `EVP_PKEY` load |
 | Sans-I/O `TlsSession` + `BioPair` (`BIO_nread0` / `BIO_nwrite0`) | **v0.1** | Pure byte-buffer pump in `perno_tls.spi` |
-| Layer-1 `TlsStream[S]`, `ClosingTlsStream`, `BufChain` coalescing, poisoning | **v0.1** | `StopToken` + `Duration` timeout + `alloc_spy == 0` steady-state |
-| Post-handshake `into_split()` (`TlsReadHalf`, `TlsWriteHalf`, `reunite()`) | **v0.1** | `perno.sync.LocalMutex` serializes `wbio -> write_half` flushes |
-| ALPN, SNI (exact + wildcard) + wait-free atomic `reload()`, mTLS, OCSP stapling, tickets, client LRU+TTL cache, keylog | **v0.1** | Strictly synchronous, non-throwing OpenSSL C callbacks |
-| `perno-http` bridge (`TlsAcceptor`, `TlsConnector`, `TlsListener`, `TlsIncoming`, `MaybeTlsStream[S]`) | **v0.1** | `Send + Copyable` acceptor/connector; zero-vtable `Plain \| Tls` |
+| Layer-1 `TlsStream[S]`, `ClosingTlsStream`, 16 KiB `BufChain` coalescing + 2-iovec `writev` wraparound, poisoning | **v0.1** | `AsyncClose`, `AsyncWriteVectored`, `StopToken` + `Duration` timeout + `alloc_spy == 0` steady-state |
+| Post-handshake `into_split(io)` (`perno.spi.SplittableStream`, `TlsReadHalf`, `TlsWriteHalf`, `reunite()`) | **v0.1** | Shard-slab `_TlsSplitCore` (`alloc_spy == 0`), zero-FD-leak errors, conditional `Deinitable`, `LocalMutex` flush ordering |
+| ALPN (`selected_alpn()`), SNI (`SniEntry` / `from_resolver` / `strict_sni`) + shared `TlsAcceptor.copy()` live `.reload()`, mTLS (RFC 4514 DN + `peer_cert_chain_der`), OCSP stapling, `TicketKey.generate()`, DER-serialized LRU+TTL client cache, keylog | **v0.1** | Strictly synchronous, non-throwing OpenSSL C callbacks; TSan-safe `SessionCacheMode.SHARED` + monotonic clock refresh |
+| `perno-http` bridge (`TlsAcceptor`, `TlsConnector.connect_addr`, `TlsListener`, `TlsIncoming`, `MaybeTlsStream[S]`, `probe_idle_healthy(io)`, `abort_sync()`) | **v0.1** | `Send + Copyable` acceptor/connector; zero-vtable `Plain \| Tls` with true plaintext `writev`; zero internal `perno.*` imports or private field access |
 | Layer-0 P2300 `TlsSenders` | **v0.2** | Deferred; v0.1 ships Sans-I/O `TlsSession` + Layer-1 `TlsStream` |
 | Linux kTLS kernel offload (`perno_tls.experimental`) | **v0.2** | Deferred; BIO pair zero-copy rings cover v0.1 |
 | TLS 1.3 0-RTT early data | **v0.2** | Deferred |

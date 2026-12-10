@@ -1,16 +1,18 @@
-"""Example 3: Multi-domain SNI routing (`*.example.com` + exact) and atomic `TlsAcceptor.reload()` / ticket key rotation."""
+"""Example 3: Multi-domain SNI routing (`*.example.com` + exact), shared `TlsAcceptor.copy()` live `.reload()`, and `TicketKey.generate()` rotation."""
 
 from std.collections import Array, List
 from std.memory import MutPointer
+from std.testing import assert_equal
 
 from perno import FiberIo, SockAddr, run
 from perno.bytes import Bytes
-from perno.io.stream import read_exact
-from perno.proactor import DefaultProactor
+from perno.spi import DefaultProactor, read_exact
 from perno_tls import (
     CertKeyPair,
     RootCertStore,
     SniEntry,
+    StaticCertResolver,
+    TicketKey,
     TlsAcceptor,
     TlsClientConfig,
     TlsConfig,
@@ -90,33 +92,35 @@ def main() raises:
                     c1.write_all(io, Bytes.from_static("sni1").as_span())
                     var r1 = Array[UInt8, 8](fill=UInt8(0))
                     read_exact(c1[], io, Span(r1)[0:4])
+                    assert_equal(c1.server_name().value(), "api.example.com")
                     print(
                         "tls_sni_hot_reload 1 sni=",
-                        c1.connection_info().sni.or_else("none"),
+                        c1.server_name().value(),
                     )
 
-                # 2. Hot-reload SNI table + rotate session ticket keys without dropping listener
-                var next_entries = List[SniEntry]()
-                next_entries.append(SniEntry("api.perno.test", alt_pair^))
+                # 2. Hot-reload SNI table via StaticCertResolver + rotate TicketKey live
+                # (`TlsAcceptor.copy()` inside `listener` observes the reload immediately!)
+                var resolver = StaticCertResolver(default_pair^)
+                resolver.add_entry("api.perno.test", alt_pair^)
                 acceptor.reload(
-                    TlsServerConfig(
-                        default_pair^,
-                        sni_entries=next_entries^,
+                    TlsServerConfig.from_resolver(
+                        resolver,
                         tls_config=TlsConfig(
                             preset=TlsProtocolPreset.TLS_1_3_ONLY
                         ),
                     )
                 )
-                acceptor.rotate_ticket_keys_random()
+                acceptor.rotate_ticket_keys(TicketKey.generate())
 
                 var s2 = connector.connect_addr(io, addr, "api.perno.test")
                 with s2^.closing(io) as c2:
                     c2.write_all(io, Bytes.from_static("sni2").as_span())
                     var r2 = Array[UInt8, 8](fill=UInt8(0))
                     read_exact(c2[], io, Span(r2)[0:4])
+                    assert_equal(c2.server_name().value(), "api.perno.test")
                     print(
                         "tls_sni_hot_reload 2 sni=",
-                        c2.connection_info().sni.or_else("none"),
+                        c2.server_name().value(),
                     )
         return True
 

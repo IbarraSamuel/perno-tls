@@ -1,12 +1,12 @@
-"""Example 1: Async TLS 1.3 echo server & client using `TlsListener`, `TlsConnector`, and `ClosingTlsStream`."""
+"""Example 1: Async TLS 1.3 echo server & client using `TlsListener`, `TlsIncoming`, `TlsConnector`, and `ClosingTlsStream`."""
 
 from std.collections import Array
 from std.memory import MutPointer
+from std.testing import assert_equal
 
-from perno import FiberIo, SockAddr, run
+from perno import Duration, FiberIo, SockAddr, run
 from perno.bytes import Bytes
-from perno.io.stream import read_exact
-from perno.proactor import DefaultProactor
+from perno.spi import DefaultProactor, read_exact
 from perno_tls import (
     CertKeyPair,
     RootCertStore,
@@ -33,7 +33,10 @@ def main() raises:
                 CertKeyPair.from_pem_bytes(
                     chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
                 ),
-                tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+                tls_config=TlsConfig(
+                    preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                    alpn_protocols=[String("echo/1")],
+                ),
             )
         )
         var roots = RootCertStore.empty()
@@ -41,7 +44,10 @@ def main() raises:
         var connector = TlsConnector(
             TlsClientConfig(
                 root_store=Optional(roots^),
-                tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+                tls_config=TlsConfig(
+                    preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                    alpn_protocols=[String("echo/1")],
+                ),
             )
         )
 
@@ -63,15 +69,22 @@ def main() raises:
                     with inc^.handshake_closing(io2) as srv:
                         var buf = Array[UInt8, 256](fill=UInt8(0))
                         while True:
-                            var n = srv.read(io2, Span(buf))
+                            var n = srv.read_with(
+                                io2,
+                                Span(buf),
+                                timeout=Optional(Duration.secs(5)),
+                            )
                             if n == 0:
                                 break
                             srv.write_all(io2, Span(buf)[0:n])
 
                 grp[].spawn(io, lp, _server, usable_stack_bytes=262144)
 
-                var stream = connector.connect_addr(io, addr, "localhost")
+                var stream = connector.connect_addr(
+                    io, addr, "localhost", timeout=Optional(Duration.secs(5))
+                )
                 with stream^.closing(io) as cli:
+                    assert_equal(cli.selected_alpn().value(), "echo/1")
                     var msg = Bytes.from_static("hello from tls_echo!")
                     cli.write_all(io, msg.as_span())
                     var reply = Array[UInt8, 32](fill=UInt8(0))
@@ -79,6 +92,8 @@ def main() raises:
                     print(
                         "tls_echo received:",
                         String(unsafe_from_utf8=Span(reply)[0 : len(msg)]),
+                        "alpn=",
+                        cli.selected_alpn().value(),
                     )
         return True
 

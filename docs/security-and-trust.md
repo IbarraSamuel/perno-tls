@@ -12,7 +12,8 @@ By default (`TlsProtocolPreset.DEFAULT`), both **TLS 1.2** and **TLS 1.3** are e
 
 - **TLS 1.2 cipher list**: Restricted exclusively to **ECDHE + AEAD** (`AES-GCM` and `CHACHA20-POLY1305`)—**never** OpenSSL's permissive `DEFAULT` string.
 - **TLS 1.3 ciphersuites**: `TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256`.
-- **Disabled legacy features**: `SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION` is always applied to every `SSL_CTX`, plus `SSL_OP_CIPHER_SERVER_PREFERENCE` on server contexts.
+- **Disabled legacy features**: `SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION` is always applied to every `SSL_CTX`, plus `SSL_OP_CIPHER_SERVER_PREFERENCE` and `SSL_SESS_CACHE_OFF` on server contexts (disabling OpenSSL's redundant stateful server-side cache when stateless session tickets are used).
+- **Strict SNI enforcement**: When `TlsServerConfig(strict_sni=True)` is set, `_sni_servername_cb` rejects **both** unrecognized hostnames **and** missing SNI extensions with a fatal `unrecognized_name` alert.
 
 ```mojo
 from std.testing import assert_equal, assert_true
@@ -63,7 +64,7 @@ def main() raises:
 | **`CA_ONLY_NO_HOSTNAME`** | `SSL_VERIFY_PEER` | Skipped (verifies CA chain & expiry only) | Sent for DNS names unless `disable_sni=True` |
 | **`INSECURE_SKIP_VERIFY`** | `SSL_VERIFY_NONE` | Skipped (no certificate verification) | Sent for DNS names unless `disable_sni=True` |
 
-When connecting to an IP literal (e.g., `"127.0.0.1"`, `"::1"`, or `"[::1]"`), `perno-tls` strips optional brackets, suppresses the TLS SNI extension (RFC 6066 prohibits IP addresses in SNI), and verifies the IP SAN via `X509_VERIFY_PARAM_set1_ip_asc`.
+When connecting to an IP literal (e.g., `"127.0.0.1"`, `"::1"`, or `"[::1]"`), `perno-tls` strips optional brackets, detects IPv4/IPv6 literals via `perno.SockAddr.is_ip_literal`, suppresses the TLS SNI extension (RFC 6066 prohibits IP addresses in SNI), and verifies the IP SAN via `X509_VERIFY_PARAM_set1_ip_asc`.
 
 ```mojo
 from std.testing import assert_false, assert_true
@@ -87,13 +88,13 @@ def main() raises:
 
 ## 3. `CertKeyPair`: Full-Chain Memory Loading & Zero Key Retention
 
-`CertKeyPair` parses PEM chains (leaf + intermediates via `BIO_new_mem_buf` + looping `PEM_read_bio_X509`) or DER chains (`d2i_X509`), loads the private key into an `EVP_PKEY*`, validates that the key matches the leaf certificate (`SSL_CTX_check_private_key`), and **immediately cleanses (`OPENSSL_cleanse`) and drops** temporary key byte buffers.
+`CertKeyPair` parses PEM chains (leaf + intermediates via `BIO_new_mem_buf` + looping `PEM_read_bio_X509`) or DER chains (`d2i_X509`), loads the private key into an `EVP_PKEY*` bound to the active `OSSL_LIB_CTX` via OpenSSL 3.x `_ex` loaders (`PEM_read_bio_PrivateKey_ex` / `d2i_AutoPrivateKey_ex`, reusing the process-wide `OpenSsl3Backend.shared()` singleton by default), validates that the key matches the leaf certificate (`SSL_CTX_check_private_key`), and **immediately cleanses (`OPENSSL_cleanse`) and drops** temporary key byte buffers.
 
 - `CertKeyPair.from_pem_bytes(cert_chain_pem, private_key_pem)`
 - `CertKeyPair.from_pem_files(cert_path, key_path)`
 - `CertKeyPair.from_der_bytes(cert_der_chain, private_key_der)`
 
-No raw private-key bytes are ever retained on `CertKeyPair`, `TlsServerConfig`, `TlsAcceptor`, or formatted in `TlsErrorContext`.
+No raw private-key bytes are ever retained on `CertKeyPair`, `TlsServerConfig`, `TlsAcceptor`, or formatted in `TlsErrorContext`. On completed connections, `TlsConnectionInfo` exposes RFC 4514 `peer_subject` and `peer_issuer` DNs (via `X509_NAME_print_ex`) along with `peer_cert_der` and the full deduplicated `peer_cert_chain_der`.
 
 ---
 
@@ -104,7 +105,7 @@ No raw private-key bytes are ever retained on `CertKeyPair`, `TlsServerConfig`, 
   - Loads anchors directly via `X509_STORE_add_cert`.
   - **Strictly skips** `SSL_CTX_set_default_verify_paths()`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and all OS PEM bundle probes—ensuring 100% hermetic behavior for `SimProactor` DST.
 - **System Trust Store (`root_store=None`, default)**:
-  1. Loads `SSL_CERT_FILE` / `SSL_CERT_DIR` if set.
+  1. Loads `SSL_CERT_FILE` (via `SSL_CTX_load_verify_file`) and `SSL_CERT_DIR` (via `SSL_CTX_load_verify_dir` / PEM files) if set.
   2. Calls `SSL_CTX_set_default_verify_paths(ctx)`.
   3. Checks `OPENSSL_sk_num(X509_STORE_get0_objects(...))`. If 0 anchors are loaded, probes standard conda & OS PEM bundles (`$CONDA_PREFIX/ssl/cert.pem`, `$CONDA_PREFIX/ssl/cacert.pem`, `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`, `/etc/openssl/cert.pem`).
   4. If still 0 anchors are found, raises `TlsError.TRUST_STORE_EMPTY`.

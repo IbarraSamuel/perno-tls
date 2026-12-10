@@ -17,8 +17,8 @@ Every compile-time recipe below maps to `tests/compile_fail/` (`pixi run test-co
 **Broken:**
 <!-- doc-test: compile-fail -->
 ```mojo
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import ClosingTlsStream
 
 
@@ -35,8 +35,8 @@ def main():
 **Fixed:** Consume `ClosingTlsStream` via `with stream^.closing(io) as s:`, `.close()`, or `.abort()`:
 
 ```mojo
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import ClosingTlsStream
 
 
@@ -61,8 +61,8 @@ def main():
 **Broken:**
 <!-- doc-test: compile-fail -->
 ```mojo
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import ClosingTlsStream
 
 
@@ -84,8 +84,8 @@ def main():
 **Fixed:** Always use a `with` statement so `__exit__` runs automatically on unwind:
 
 ```mojo
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import ClosingTlsStream
 
 
@@ -114,8 +114,8 @@ def main():
 **Broken (`ClosingMaybeTlsStream`):**
 <!-- doc-test: compile-fail -->
 ```mojo
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import ClosingMaybeTlsStream
 
 
@@ -132,7 +132,7 @@ def main():
 **Broken (`ClosingTlsListener`):**
 <!-- doc-test: compile-fail -->
 ```mojo
-from perno.io.traits import Io
+from perno.spi import Io
 from perno_tls import ClosingTlsListener
 
 
@@ -149,8 +149,8 @@ def main():
 **Fixed:** Use `with stream^.closing(io) as s:` / `with listener^.closing(io) as l:` or explicit `.close()`:
 
 ```mojo
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import ClosingMaybeTlsStream, ClosingTlsListener
 
 
@@ -179,8 +179,8 @@ def main():
 **Broken:**
 <!-- doc-test: compile-fail -->
 ```mojo
-from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
-from perno.io.traits import Io
+from perno.spi import OwnedReadHalf, OwnedWriteHalf
+from perno.spi import Io
 from perno_tls import ClosingTlsReadHalf
 
 
@@ -201,8 +201,8 @@ def main():
 **Fixed:** Consume split guards via `with read_half^.closing(io) as r:` or `.close()`:
 
 ```mojo
-from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
-from perno.io.traits import Io
+from perno.spi import OwnedReadHalf, OwnedWriteHalf
+from perno.spi import Io
 from perno_tls import ClosingTlsReadHalf, ClosingTlsWriteHalf
 
 
@@ -236,8 +236,8 @@ def main():
 **Broken:**
 <!-- doc-test: compile-fail -->
 ```mojo
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import ClosingTlsStream
 
 
@@ -256,8 +256,8 @@ def main():
 **Fixed:** Use the handle strictly inside the `with` block:
 
 ```mojo
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import ClosingTlsStream
 
 
@@ -283,7 +283,7 @@ def main():
 **Broken (`TlsStream`):**
 <!-- doc-test: compile-fail -->
 ```mojo
-from perno.io.tcp import TcpStream
+from perno import TcpStream
 from perno_tls import TlsStream
 
 
@@ -352,8 +352,8 @@ def main() raises:
 **Broken:**
 <!-- doc-test: compile-fail -->
 ```mojo
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import TlsStream
 
 
@@ -371,8 +371,8 @@ def main():
 ```mojo
 from std.collections import Array
 
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 from perno_tls import TlsStream
 
 
@@ -395,4 +395,6 @@ def main():
 | **`TlsError.TRUST_STORE_EMPTY`** | System CA store has 0 certificates, an empty `RootCertStore` was passed, or `ClientAuthMode != NONE` was configured without `client_ca_store`. | Ensure `ca-certificates` is installed (`$CONDA_PREFIX/ssl/cert.pem`) or populate `RootCertStore` via `add_pem_bytes` / `add_pem_file`. |
 | **`TlsError.UNEXPECTED_EOF` (`IoError.CONNABORTED`)** | Peer closed TCP without sending TLS `close_notify` (potential truncation attack). | Fix peer shutdown, or opt into `TlsConfig(ignore_unexpected_eof=True)` if interoperating with legacy peers. |
 | **`TlsError.POISONED` (`IoError.CONNABORTED`)** | A `StopToken`, timeout, or transport write error interrupted a handshake or write after partial ciphertext was flushed to `S`. | Do not reuse the stream; `ClosingTlsStream.__exit__` calls `abort()` automatically. |
+| **`IoError.INVAL` / `CONNABORTED` from `into_split(io)`** | Called `into_split(io)` on an un-handshaked, closed, or poisoned stream. | `into_split(io)` automatically aborts/closes the underlying FD before raising (zero FD leak); split only after handshake completion on healthy streams. |
+| **Stall after calling `abort_sync()` on live shard** | `abort_sync()` calls raw POSIX `close(fd)` without clearing the proactor's `ReadinessAdapter` state, so a subsequent socket reusing that FD number won't be re-armed in `kqueue`/`epoll`. | Use `abort_sync()` **only** in emergency post-runtime destructors when no `Io` handle exists; always call `.close(io)` or `.abort(io)` whenever `Io` is available. |
 | **`IoError.EPOLL_FALLBACK_REQUIRED` (`-1001`)** | Running under Docker seccomp where `io_uring_setup` is blocked (`LD-3`). | Set `PERNO_ALLOW_EPOLL_FALLBACK=1` or configure `ProactorConfig(allow_epoll_fallback=True)`. |

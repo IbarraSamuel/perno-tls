@@ -1,12 +1,12 @@
-"""Example 4: Mutual TLS (`ClientAuthMode.REQUIRED`) with peer certificate inspection and OCSP stapling."""
+"""Example 4: Mutual TLS (`ClientAuthMode.REQUIRED`) with RFC 4514 DN + full `peer_cert_chain_der` inspection and OCSP stapling."""
 
 from std.collections import Array
 from std.memory import MutPointer
+from std.testing import assert_equal, assert_true
 
 from perno import FiberIo, SockAddr, run
 from perno.bytes import Bytes
-from perno.io.stream import read_exact
-from perno.proactor import DefaultProactor
+from perno.spi import DefaultProactor, read_exact
 from perno_tls import (
     CertKeyPair,
     ClientAuthMode,
@@ -73,11 +73,17 @@ def main() raises:
                     var st = lptr[].accept(io2)
                     with st^.closing(io2) as srv:
                         var s_info = srv.connection_info()
+                        assert_true(s_info.peer_verified)
+                        assert_true(len(s_info.peer_cert_chain_der) >= 1)
                         print(
                             "tls_mtls_and_ocsp server verified=",
                             s_info.peer_verified,
                             "subject=",
                             s_info.peer_subject.or_else("none"),
+                            "issuer=",
+                            s_info.peer_issuer.or_else("none"),
+                            "chain_len=",
+                            len(s_info.peer_cert_chain_der),
                         )
                         var buf = Array[UInt8, 16](fill=UInt8(0))
                         var n = srv.read(io2, Span(buf))
@@ -91,9 +97,15 @@ def main() raises:
                     cli.write_all(io, Bytes.from_static("mtls-ok").as_span())
                     var rbuf = Array[UInt8, 16](fill=UInt8(0))
                     read_exact(cli[], io, Span(rbuf)[0:7])
+                    var c_info = cli.connection_info()
+                    assert_equal(len(c_info.peer_cert_chain_der), 2)
                     print(
                         "tls_mtls_and_ocsp client cipher=",
-                        cli.connection_info().cipher_name,
+                        c_info.cipher_name,
+                        "server_subject=",
+                        c_info.peer_subject.or_else("none"),
+                        "server_chain_len=",
+                        len(c_info.peer_cert_chain_der),
                     )
         return True
 

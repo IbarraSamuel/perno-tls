@@ -1,12 +1,12 @@
-"""Example 6: Hermetic Deterministic Simulation Testing (`SimProactor`, `strict_fds=True`, virtual clock)."""
+"""Example 6: Hermetic Deterministic Simulation Testing (`SimProactor`, `strict_fds=True`, virtual clock & `probe_idle_healthy`)."""
 
 from std.collections import Array
 from std.memory import MutPointer
+from std.testing import assert_equal, assert_true
 
-from perno import FiberIo, SockAddr, sim_run
+from perno import Duration, FiberIo, SockAddr, sim_run
 from perno.bytes import Bytes
-from perno.io.stream import read_exact
-from perno.proactor import SimProactor
+from perno.spi import SimProactor, read_exact
 from perno_tls import (
     CertKeyPair,
     RootCertStore,
@@ -67,9 +67,15 @@ def main() raises:
 
                 var cli = connector.connect_addr(io, addr, "localhost")
                 with cli^.closing(io) as c:
+                    io.sleep(Duration.ms(10))
+                    # Non-blocking idle health check works identically under SimProactor DST
+                    assert_true(c.probe_idle_healthy(io))
                     c.write_all(io, Bytes.from_static("dst-sim").as_span())
                     var rbuf = Array[UInt8, 16](fill=UInt8(0))
                     read_exact(c[], io, Span(rbuf)[0:7])
+                    assert_equal(
+                        String(unsafe_from_utf8=Span(rbuf)[0:7]), "dst-sim"
+                    )
                     print(
                         "tls_dst_sim received:",
                         String(unsafe_from_utf8=Span(rbuf)[0:7]),

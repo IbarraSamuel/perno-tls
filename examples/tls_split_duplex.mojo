@@ -1,12 +1,12 @@
-"""Example 5: Full-duplex `into_split(io)` (`TlsReadHalf` / `TlsWriteHalf`) with concurrent TLS 1.3 `key_update`."""
+"""Example 5: Slab-backed full-duplex `into_split(io)` (`TlsReadHalf` / `TlsWriteHalf`), `write_chain_with`, TLS 1.3 `key_update`, and `reunite()`."""
 
 from std.collections import Array
 from std.memory import MutPointer
+from std.testing import assert_equal
 
-from perno import FiberIo, SockAddr, run
-from perno.bytes import Bytes
-from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
-from perno.proactor import DefaultProactor
+from perno import Duration, FiberIo, SockAddr, run
+from perno.bytes import BufChain, Bytes
+from perno.spi import DefaultProactor, OwnedReadHalf, OwnedWriteHalf, read_exact
 from perno_tls import (
     CertKeyPair,
     RootCertStore,
@@ -92,6 +92,20 @@ def main() raises:
                                     break
                                 got += n
 
+                    # Second short connection demonstrating slab-backed into_split(io) -> reunite()
+                    var st2 = lptr[].accept(io2)
+                    var rh2, wh2 = st2^.into_split(io2)
+                    var b2 = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(rh2, io2, Span(b2)[0:7])
+                    var ch2 = BufChain()
+                    ch2.push(Bytes.copy_from(Span(b2)[0:4]))
+                    ch2.push(Bytes.copy_from(Span(b2)[4:7]))
+                    _ = wh2.write_chain_with(
+                        io2, ch2, timeout=Optional(Duration.secs(5))
+                    )
+                    var reunited = rh2^.reunite(wh2^)
+                    reunited^.close(io2)
+
                 grp[].spawn(io, lp, _server, usable_stack_bytes=262144)
 
                 var cli = connector.connect_addr(io, addr, "localhost")
@@ -120,7 +134,19 @@ def main() raises:
                             if n == 0:
                                 break
                             got += n
+                        assert_equal(got, _MSG_BYTES)
                         print("tls_split_duplex full-duplex bytes=", got)
+
+                # Reunite demonstration on client side
+                var cli2 = connector.connect_addr(io, addr, "localhost")
+                var cr2, cw2 = cli2^.into_split(io)
+                cw2.write_all(io, Bytes.from_static("reunite").as_span())
+                var rx2 = Array[UInt8, 8](fill=UInt8(0))
+                read_exact(cr2, io, Span(rx2)[0:7])
+                assert_equal(String(unsafe_from_utf8=Span(rx2)[0:7]), "reunite")
+                var cli_reunited = cr2^.reunite(cw2^)
+                cli_reunited^.close(io)
+                print("tls_split_duplex reunite=ok")
         return True
 
     _ = run(_entry)

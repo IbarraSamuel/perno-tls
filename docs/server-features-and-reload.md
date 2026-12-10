@@ -8,7 +8,7 @@
 
 ## 1. ALPN Negotiation (`h2` / `http/1.1` / Custom)
 
-Configure `TlsConfig.alpn_protocols` in preference order. On the server, `_alpn_select_cb` selects the first server-preferred protocol also offered by the client (or sends a fatal alert when `alpn_required=True` and there is no overlap).
+Configure `TlsConfig.alpn_protocols` in preference order. On the server, `_alpn_select_cb` selects the first server-preferred protocol also offered by the client (or sends a fatal alert when `alpn_required=True` and there is no overlap). Post-handshake, call `stream.selected_alpn()` (`Optional[StringSpan]`, `alloc_spy == 0`) to dispatch `"h2"` vs. `"http/1.1"` without allocating a full `TlsConnectionInfo`.
 
 ```mojo
 from std.testing import assert_equal, assert_true
@@ -39,15 +39,22 @@ def main() raises:
 
 ## 2. Multi-Domain SNI & Wait-Free Atomic Hot Reload
 
-`TlsServerConfig.sni_entries` (`List[SniEntry]`) maps exact hostnames (`"api.example.com"`) and single-label wildcards (`"*.example.com"`, per RFC 6125) to per-domain `CertKeyPair`, optional per-domain `alpn_protocols`, and optional `OcspResponse`:
+`TlsServerConfig.sni_entries` (`List[SniEntry]`) — or `TlsServerConfig.from_resolver(StaticCertResolver(...))` — maps exact hostnames (`"api.example.com"`) and single-label wildcards (`"*.example.com"`, per RFC 6125) to per-domain `CertKeyPair`, optional per-domain `alpn_protocols`, and optional `OcspResponse`:
 
-- **Wait-free readers**: `TlsAcceptor.accept(...)` acquires an atomic-refcounted `AcceptorSnapshotGuard` without ever taking `_reload_lock`.
-- **Synchronous SNI callback**: `_sni_servername_cb` reads the pinned immutable `SniTableSnapshot` with zero allocations, zero locks, and zero exceptions. Set `strict_sni=True` to reject unknown SNI names with `SSL_AD_UNRECOGNIZED_NAME`.
-- **Atomic hot reload**: Calling `acceptor.reload(new_server_config)` builds the new `SniTableSnapshot` completely off the lock, atomically swaps the pointer, waits for any in-progress snapshot acquire to finish, and releases the old snapshot (existing connections keep their pinned `SSL_CTX*` until they close).
+- **Wait-free readers**: `TlsAcceptor.accept(...)` acquires an atomic-refcounted `AcceptorSnapshotGuard` without ever taking the reload `SpinLock`.
+- **Synchronous SNI callback & `strict_sni`**: `_sni_servername_cb` reads the pinned immutable `SniTableSnapshot` with zero allocations, zero locks, and zero exceptions. Set `strict_sni=True` to reject **both** unknown hostnames and missing SNI extensions with `SSL_AD_UNRECOGNIZED_NAME`.
+- **Shared live atomic hot reload**: `TlsAcceptor.copy()` shares the same refcounted `_AcceptorBox`, so calling `acceptor.reload(new_server_config)` on one handle updates every shard's listener live. `reload()` builds the new `SniTableSnapshot` completely off-lock, atomically swaps the pointer under `perno.spi.SpinLock`, drains in-progress acquires, and releases the old snapshot once active connections close.
 - **Preserved ticket keys**: `TlsAcceptor.reload(...)` preserves the active `TicketKeyRing` so in-flight client session tickets continue resuming seamlessly across certificate rotations.
 
 ```mojo
-from perno_tls import CertKeyPair, OcspResponse, SniEntry, TlsAcceptor, TlsServerConfig
+from perno_tls import (
+    CertKeyPair,
+    OcspResponse,
+    SniEntry,
+    StaticCertResolver,
+    TlsAcceptor,
+    TlsServerConfig,
+)
 
 
 def reload_multi_domain_acceptor(
@@ -56,6 +63,7 @@ def reload_multi_domain_acceptor(
     wildcard_cert: CertKeyPair,
     ocsp_der: Span[UInt8, _],
 ) raises:
+    # Option A: SniEntry list (supports per-domain OCSP staples & ALPN overrides)
     var staple = OcspResponse.from_der_bytes(ocsp_der)
     var entries = List[SniEntry]()
     entries.append(
@@ -74,6 +82,12 @@ def reload_multi_domain_acceptor(
     next_cfg.tls_config.alpn_protocols.append(String("http/1.1"))
     acceptor.reload(next_cfg^)
 
+    # Option B: declarative StaticCertResolver -> TlsServerConfig.from_resolver(...)
+    var resolver = StaticCertResolver(default_cert.copy())
+    resolver.add_entry("*.example.com", wildcard_cert.copy())
+    var res_cfg = TlsServerConfig.from_resolver(resolver, strict_sni=True)
+    acceptor.reload(res_cfg^)
+
 
 def main():
     pass
@@ -83,7 +97,7 @@ def main():
 
 ## 3. Stateless Session Ticket Rotation (`TicketKey` / `TicketKeyRing`)
 
-`TicketKey` holds an 80-byte `[name(16) || aes_256(32) || hmac_sha256(32)]` key and zeroes its fields on `__deinit__`. `TlsAcceptor.rotate_ticket_keys(new_primary)` or `acceptor.rotate_ticket_keys_random()` promotes a new primary encryption key while retaining up to 4 previous decryption keys (returning `2` from OpenSSL's EVP ticket callback so clients automatically renew tickets under the new primary key):
+`TicketKey` holds an 80-byte `[name(16) || aes_256(32) || hmac_sha256(32)]` key (`TicketKey.generate()` or `TicketKey.from_bytes(...)`) and zeroes its fields on `__deinit__`. Server contexts also set `SSL_SESS_CACHE_OFF` to avoid OpenSSL's redundant stateful server-side cache when stateless tickets are active. `TlsAcceptor.rotate_ticket_keys(new_primary)` or `acceptor.rotate_ticket_keys_random()` promotes a new primary encryption key while retaining up to 4 previous decryption keys (returning `2` from OpenSSL's EVP ticket callback so clients automatically renew tickets under the new primary key):
 
 ```mojo
 from std.collections import Array
@@ -94,17 +108,21 @@ from perno_tls.spi import OpenSsl3Backend, TicketKeyRing
 
 
 def main() raises:
-    var backend = OpenSsl3Backend()
+    var backend = OpenSsl3Backend.shared()
     var ring = TicketKeyRing(backend)
     assert_equal(ring.total_keys(), 1)
+
+    var k_gen = TicketKey.generate()
+    ring.rotate(k_gen^)
+    assert_equal(ring.total_keys(), 2)
 
     var raw = Array[UInt8, 80](fill=UInt8(0x42))
     var k2 = TicketKey.from_bytes(Span(raw))
     ring.rotate(k2^)
-    assert_equal(ring.total_keys(), 2)
+    assert_equal(ring.total_keys(), 3)
 
     ring.rotate_random()
-    assert_equal(ring.total_keys(), 3)
+    assert_equal(ring.total_keys(), 4)
 
     # Wrong key lengths fail cleanly
     var short_buf = Array[UInt8, 16](fill=UInt8(0))
@@ -123,7 +141,7 @@ def main() raises:
 Enable mTLS on the server by setting `client_auth` to `ClientAuthMode.OPTIONAL` or `ClientAuthMode.REQUIRED` alongside `client_ca_store`:
 
 - Missing `client_ca_store` when `client_auth != NONE` is rejected immediately with `TlsError.TRUST_STORE_EMPTY`.
-- On completion, `stream.connection_info()` exposes `peer_verified`, `peer_cert_der`, `peer_subject`, and `peer_issuer`.
+- On completion, `stream.connection_info()` exposes `peer_verified`, `peer_cert_der`, the full deduplicated `peer_cert_chain_der` (leaf + intermediates), and RFC 4514 `peer_subject` and `peer_issuer` DNs (via `X509_NAME_print_ex`).
 
 ```mojo
 from std.testing import assert_true
@@ -173,9 +191,10 @@ def main() raises:
 
 ## 6. Bounded Client `SessionCache` (`SHARED` vs. `SHARD_LOCAL`)
 
-`TlsConnector` maintains a bounded LRU + TTL cache of OpenSSL `SSL_SESSION*` handles keyed by `(host_or_sni, port, alpn_csv)` using `io.io_now_ns()` for DST determinism:
+`TlsConnector` maintains a bounded LRU + TTL cache keyed by `(host_or_sni, port, alpn_csv)` using monotonic `io.io_now_ns()` (refreshed before every handshake step, read, and `probe_idle_healthy` so late TLS 1.3 `NewSessionTicket` messages on long-idle connections get their full TTL):
 
-- **`SessionCacheMode.SHARED` (default)**: Protects LRU metadata + `SSL_SESSION_up_ref`/`SSL_SESSION_free` under a tiny spinlock (never held across I/O).
+- **TSan-safe DER serialization**: Sessions are serialized via `i2d_SSL_SESSION` before locking and deserialized into fresh, unshared `SSL_SESSION*` handles via `d2i_SSL_SESSION` after unlocking, eliminating cross-thread OpenSSL `SSL_SESSION`/`peer_chain` mutation and refcount races while keeping all OpenSSL calls outside the lock.
+- **`SessionCacheMode.SHARED` (default)**: Protects LRU metadata + DER copy under `perno.spi.SpinLock` (never held across OpenSSL calls or I/O).
 - **`SessionCacheMode.SHARD_LOCAL` (`connector.with_shard_local_cache()`)**: Clones the connector with a lock-free per-shard `SessionCache` for maximum multi-core throughput.
 
 ```mojo

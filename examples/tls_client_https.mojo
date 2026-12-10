@@ -1,14 +1,15 @@
-"""Example 2: TLS client with ALPN, `BufChain` request coalescing, and session resumption."""
+"""Example 2: HTTPS client over `MaybeTlsStream` with ALPN, `write_chain_with`, `probe_idle_healthy`, and session resumption."""
 
 from std.collections import Array
 from std.memory import MutPointer
+from std.testing import assert_equal, assert_true
 
-from perno import FiberIo, SockAddr, run
+from perno import Duration, FiberIo, SockAddr, TcpStream, run
 from perno.bytes import BufChain, Bytes
-from perno.io.stream import read_exact
-from perno.proactor import DefaultProactor
+from perno.spi import DefaultProactor, read_exact
 from perno_tls import (
     CertKeyPair,
+    MaybeTlsStream,
     RootCertStore,
     SessionCacheConfig,
     SessionCacheMode,
@@ -70,8 +71,10 @@ def main() raises:
                         var st = lptr[].accept(io2)
                         with st^.closing(io2) as srv:
                             var req = Array[UInt8, 128](fill=UInt8(0))
-                            var n = srv.read(io2, Span(req))
-                            if n > 0:
+                            while True:
+                                var n = srv.read(io2, Span(req))
+                                if n == 0:
+                                    break
                                 var resp = Bytes.from_static(
                                     "HTTP/1.1 200 OK\r\nContent-Length:"
                                     " 2\r\n\r\nok"
@@ -81,22 +84,47 @@ def main() raises:
                 grp[].spawn(io, lp, _server, usable_stack_bytes=262144)
 
                 for i in range(2):
-                    var st = connector.connect_addr(io, addr, "localhost")
-                    with st^.closing(io) as cli:
-                        var info = cli.connection_info()
+                    var tls = connector.connect_addr(
+                        io,
+                        addr,
+                        "localhost",
+                        timeout=Optional(Duration.secs(5)),
+                    )
+                    var conn = MaybeTlsStream[TcpStream].tls(tls^)
+                    with conn^.closing(io) as cli:
+                        assert_equal(cli.selected_alpn().value(), "http/1.1")
+                        # Request 1 via zero-alloc coalesced write_chain_with
                         var req = BufChain()
                         req.push(Bytes.from_static("GET / HTTP/1.1\r\n"))
                         req.push(Bytes.from_static("Host: localhost\r\n\r\n"))
-                        _ = cli.write_chain(io, req)
+                        _ = cli.write_chain_with(
+                            io, req, timeout=Optional(Duration.secs(5))
+                        )
+                        var resp_len = len(
+                            Bytes.from_static(
+                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                            )
+                        )
                         var resp = Array[UInt8, 64](fill=UInt8(0))
-                        read_exact(cli[], io, Span(resp)[0:38])
+                        read_exact(cli[], io, Span(resp)[0:resp_len])
+
+                        # Keep-alive health check (absorbs TLS 1.3 NewSessionTicket silently)
+                        assert_true(cli.probe_idle_healthy(io))
+                        var req2 = BufChain()
+                        req2.push(Bytes.from_static("GET /ping HTTP/1.1\r\n"))
+                        req2.push(Bytes.from_static("Host: localhost\r\n\r\n"))
+                        _ = cli.write_chain_with(
+                            io, req2, timeout=Optional(Duration.secs(5))
+                        )
+                        read_exact(cli[], io, Span(resp)[0:resp_len])
+
                         print(
                             "tls_client_https conn=",
                             i,
                             "resumed=",
-                            info.resumed,
+                            cli.is_resumed(),
                             "alpn=",
-                            info.alpn.or_else("none"),
+                            cli.selected_alpn().value(),
                         )
         return True
 

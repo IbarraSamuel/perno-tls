@@ -55,7 +55,7 @@ def main() raises:
 
 ## 3. Configuring `TlsAcceptor` & `TlsConnector`
 
-`TlsAcceptor` (server) and `TlsConnector` (client) are `Send + Copyable + Sync` handles backed by atomic refcounting, so you can share them across all `Runtime` P-core shards:
+`TlsAcceptor` (server) and `TlsConnector` (client) are `Send + Copyable + Sync` handles backed by atomic refcounting, so you can share them across all `Runtime` P-core shards (`TlsAcceptor.copy()` shares the same live `.reload()` / ticket rotation state across every shard):
 
 ```mojo
 from perno import Duration
@@ -161,12 +161,14 @@ def run_tls_echo[
             io, addr, "localhost", timeout=Optional(Duration.secs(5))
         )
         with stream^.closing(io) as client:
-            var info = client.connection_info()
+            # Zero-alloc metadata inspection (alloc_spy == 0) + decoupled steady-state io_timeout=None
+            _ = client.selected_alpn()
             client.write_all(io, "hello-tls".as_bytes())
             var reply = Array[UInt8, 9](fill=UInt8(0))
-            var got = client.read(io, Span(reply))
+            var got = client.read_with(
+                io, Span(reply), timeout=Optional(Duration.secs(5))
+            )
             assert_equal(got, 9)
-            _ = info
 
         grp^.wait_all_raising(io)
         return echoed
@@ -180,4 +182,4 @@ def main():
 
 ## 5. Deterministic Simulation (`perno.sim_run`) Preview
 
-Because `TlsStream[S]` and `TlsListener` are generic over `I: Io` and invoke `X509_VERIFY_PARAM_set_time` via `_tls_wall_now_secs(io)`, the exact same TLS protocol code runs deterministically under `perno.sim_run(...)` with zero OS trust-store probes when `RootCertStore` is provided. See **[Testing, DST & Sanitizers](testing-dst-and-sanitizers.md)** for full runnable DST examples.
+Because `TlsStream[S]`, `MaybeTlsStream[S]`, and `TlsListener` are generic over `I: Io` and use `io.io_wall_now_ns()` -> `X509_VERIFY_PARAM_set_time`, `io.io_now_ns()` for `SessionCache` TTLs, and `io.io_try_recv` for `probe_idle_healthy(io)`, the exact same TLS protocol code runs deterministically under `perno.sim_run(...)` with zero OS trust-store probes when `RootCertStore` is provided. See **[Testing, DST & Sanitizers](testing-dst-and-sanitizers.md)** for full runnable DST examples.
