@@ -10,6 +10,7 @@ from std.collections import Array, List
 from std.ffi import OwnedDLHandle
 from std.memory import MutPointer, Pointer
 from std.os import getenv
+from std.sys import CompilationTarget
 from std.testing import TestSuite, assert_equal, assert_true
 
 from perno import (
@@ -22,10 +23,17 @@ from perno import (
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
-from perno.io.stream import read_exact
-from perno.proactor import SimProactor
-from perno.sched import RuntimeApp
-from perno.spi import Proactor, Runtime, with_default_runtime
+from perno.experimental import LinuxProactorKind, probe_linux_proactor_kind
+from perno.spi import (
+    DefaultProactor,
+    EpollProactor,
+    IoUringProactor,
+    KqueueProactor,
+    Proactor,
+    Runtime,
+    SimProactor,
+    read_exact,
+)
 from perno_tls import (
     PERNO_TLS_VERSION,
     CertKeyPair,
@@ -198,7 +206,36 @@ def test_consumer_sim_proactor_tls_and_split() raises:
     assert_true(sim_run(_entry, strict_fds=True).into_value())
 
 
-struct _MojocLoopbackApp(RuntimeApp):
+trait _LiveRuntimeApp:
+    comptime Result: Movable & Deinitable
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Self.Result:
+        ...
+
+
+def _run_live_runtime[
+    A: _LiveRuntimeApp
+](mut app: A, config: RuntimeConfig = RuntimeConfig()) raises -> A.Result:
+    comptime if CompilationTarget.is_linux():
+        var kind: LinuxProactorKind
+        try:
+            kind = probe_linux_proactor_kind(config.proactor_config)
+        except err:
+            raise err.to_error()
+        if kind == LinuxProactorKind.IO_URING:
+            with Runtime[IoUringProactor](config) as rt:
+                return app.run(rt[])
+        with Runtime[EpollProactor](config) as rt:
+            return app.run(rt[])
+    elif CompilationTarget.is_macos():
+        with Runtime[KqueueProactor](config) as rt:
+            return app.run(rt[])
+    else:
+        with Runtime[DefaultProactor](config) as rt:
+            return app.run(rt[])
+
+
+struct _MojocLoopbackApp(_LiveRuntimeApp):
     comptime Result = Bool
     var spy_active: Bool
     var has_non_wp: Bool
@@ -319,7 +356,7 @@ def test_consumer_live_loopback_and_alloc_spy() raises:
     var has_non_wp = dl.check_symbol("perno_alloc_spy_non_ossl_wpacket_count")
     var dl_ptr = Pointer(to=dl).unsafe_origin_cast[MutUntrackedOrigin]()
     var app = _MojocLoopbackApp(spy_active, has_non_wp, dl_ptr)
-    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    assert_true(_run_live_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = dl^
 
 

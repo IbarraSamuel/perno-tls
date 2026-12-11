@@ -1252,8 +1252,8 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
     var _current: Atomic[UInt64]
     var _acquiring: Atomic[UInt64]
     var _reload_lock: SpinLock
-    var _config_gen: UInt64
-    var _ticket_gen: UInt64
+    var _config_gen: Atomic[UInt64]
+    var _ticket_gen: Atomic[UInt64]
 
     def __init__(
         out self,
@@ -1272,8 +1272,8 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
         self._current = Atomic[UInt64](UInt64(Int(box)))
         self._acquiring = Atomic[UInt64](UInt64(0))
         self._reload_lock = SpinLock()
-        self._config_gen = UInt64(0)
-        self._ticket_gen = UInt64(0)
+        self._config_gen = Atomic[UInt64](UInt64(0))
+        self._ticket_gen = Atomic[UInt64](UInt64(0))
 
     def __deinit__(deinit self):
         var addr = self._current.load[ordering=.acquire]()
@@ -1322,7 +1322,7 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
 
         while True:
             self._reload_lock.lock()
-            var observed_ticket_gen = self._ticket_gen
+            var observed_ticket_gen = self._ticket_gen.load[ordering=.relaxed]()
             var next_ring = self._ticket_ring.copy()
             self._reload_lock.unlock()
 
@@ -1335,10 +1335,16 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
             var new_box = _alloc_snapshot_box(snap^)
 
             self._reload_lock.lock()
-            if self._ticket_gen == observed_ticket_gen:
+            if (
+                self._ticket_gen.load[ordering=.relaxed]()
+                == observed_ticket_gen
+            ):
                 self._ticket_ring = next_ring^
                 self._config = new_config^
-                self._config_gen += UInt64(1)
+                var next_config_gen = self._config_gen.load[
+                    ordering=.relaxed
+                ]() + UInt64(1)
+                self._config_gen.store[ordering=.release](next_config_gen)
                 self._swap_and_release_old(new_box)
                 return
             self._reload_lock.unlock()
@@ -1353,8 +1359,8 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
         """
         while True:
             self._reload_lock.lock()
-            var observed_config_gen = self._config_gen
-            var observed_ticket_gen = self._ticket_gen
+            var observed_config_gen = self._config_gen.load[ordering=.relaxed]()
+            var observed_ticket_gen = self._ticket_gen.load[ordering=.relaxed]()
             var cfg_copy = self._config.copy()
             var base_ring = self._ticket_ring.copy()
             self._reload_lock.unlock()
@@ -1372,11 +1378,16 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
 
             self._reload_lock.lock()
             if (
-                self._config_gen == observed_config_gen
-                and self._ticket_gen == observed_ticket_gen
+                self._config_gen.load[ordering=.relaxed]()
+                == observed_config_gen
+                and self._ticket_gen.load[ordering=.relaxed]()
+                == observed_ticket_gen
             ):
                 self._ticket_ring = Optional(next_ring^)
-                self._ticket_gen += UInt64(1)
+                var next_ticket_gen = self._ticket_gen.load[
+                    ordering=.relaxed
+                ]() + UInt64(1)
+                self._ticket_gen.store[ordering=.release](next_ticket_gen)
                 self._swap_and_release_old(new_box)
                 return
             self._reload_lock.unlock()
@@ -1385,6 +1396,17 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
     @inline(.always)
     def backend(self) -> OpenSsl3Backend:
         return self._backend.copy()
+
+    @inline(.always)
+    def reload_count(self) -> UInt64:
+        """Returns the number of committed `reload()` swaps (wait-free)."""
+        return self._config_gen.load[ordering=.acquire]()
+
+    @inline(.always)
+    def ticket_rotation_count(self) -> UInt64:
+        """Returns the number of committed `rotate_ticket_keys*()` swaps (wait-free).
+        """
+        return self._ticket_gen.load[ordering=.acquire]()
 
     @inline(.always)
     def ticket_ring_total_keys(mut self) -> Int:

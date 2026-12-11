@@ -65,8 +65,8 @@ def _alloc_acceptor_box(
     Pointer(to=ctrl[]._current).unsafe_write(init_with=_init_cur)
     Pointer(to=ctrl[]._acquiring).unsafe_write(init_with=_init_zero)
     Pointer(to=ctrl[]._reload_lock).unsafe_write(init_with=_init_lock)
-    ctrl[]._config_gen = built._config_gen
-    ctrl[]._ticket_gen = built._ticket_gen
+    Pointer(to=ctrl[]._config_gen).unsafe_write(init_with=_init_zero)
+    Pointer(to=ctrl[]._ticket_gen).unsafe_write(init_with=_init_zero)
     forget_deinit(built^)
     return ptr
 
@@ -116,6 +116,18 @@ struct TlsAcceptor(Copyable, Deinitable, Movable, Send, Sync):
     @inline(.always)
     def ticket_ring_total_keys(self) -> Int:
         return self._box[].controller.ticket_ring_total_keys()
+
+    @inline(.always)
+    def reload_count(self) -> UInt64:
+        """Returns the number of committed `reload()` swaps on this acceptor (wait-free).
+        """
+        return self._box[].controller.reload_count()
+
+    @inline(.always)
+    def ticket_rotation_count(self) -> UInt64:
+        """Returns the number of committed ticket key rotations on this acceptor (wait-free).
+        """
+        return self._box[].controller.ticket_rotation_count()
 
     def reload(self, var config: TlsServerConfig) raises TlsError:
         """Atomically swaps active certs/SNI/ALPN/OCSP while preserving `TicketKeyRing`.

@@ -34,10 +34,7 @@ from perno import (
     TcpStream,
 )
 from perno.bytes import Bytes
-from perno.io.stream import read_exact
-from perno.sched import RuntimeApp
-from perno.spi import Proactor, Runtime, with_default_runtime
-from perno.sys.thread import Thread
+from perno.spi import Proactor, Runtime, read_exact, with_default_runtime
 from perno_tls import (
     CertKeyPair,
     ClientAuthMode,
@@ -68,6 +65,11 @@ from tests.support.test_certs import (
     sample_ocsp_der,
     server_chain_pem,
     wildcard_chain_pem,
+)
+from tests.support.test_runtime import (
+    LiveRuntimeApp,
+    TestThread as Thread,
+    run_live_runtime,
 )
 
 
@@ -182,7 +184,7 @@ struct _ServerRunnerArgs:
         self.saw_mtls_subject = Atomic[UInt8](UInt8(0))
 
 
-struct _ServerWorkerApp(RuntimeApp):
+struct _ServerWorkerApp(LiveRuntimeApp):
     comptime Result = Bool
     var ctx: MutPointer[_ServerRunnerArgs, MutUntrackedOrigin]
 
@@ -278,7 +280,7 @@ def _server_worker(
     var ctx = arg.unsafe_bitcast[_ServerRunnerArgs]()
     try:
         var app = _ServerWorkerApp(ctx)
-        _ = with_default_runtime(app, RuntimeConfig(num_p_shards=1))
+        _ = run_live_runtime(app, RuntimeConfig(num_p_shards=1))
     except:
         ctx[].failed.store[ordering=.release](UInt8(1))
     return arg
@@ -472,7 +474,7 @@ def _connect_with_retry[
     raise TlsError.HANDSHAKE_FAILED
 
 
-struct _Cli1App(RuntimeApp):
+struct _Cli1App(LiveRuntimeApp):
     comptime Result = Bool
     var port1: UInt16
 
@@ -534,7 +536,7 @@ struct _Cli1App(RuntimeApp):
         return rt.run_fiber(_cli1)
 
 
-struct _CliMtlsApp(RuntimeApp):
+struct _CliMtlsApp(LiveRuntimeApp):
     comptime Result = Bool
     var port2: UInt16
 
@@ -600,7 +602,7 @@ def test_perno_tls_client_against_openssl_s_server() raises:
         var ok1: Bool
         try:
             var app1 = _Cli1App(port1)
-            ok1 = with_default_runtime(app1, RuntimeConfig(num_p_shards=1))
+            ok1 = run_live_runtime(app1, RuntimeConfig(num_p_shards=1))
         except err:
             assert_equal(s_thr1.join(), Int32(0))
             raise Error(
@@ -631,7 +633,7 @@ def test_perno_tls_client_against_openssl_s_server() raises:
         var ok2: Bool
         try:
             var app2 = _CliMtlsApp(port2)
-            ok2 = with_default_runtime(app2, RuntimeConfig(num_p_shards=1))
+            ok2 = run_live_runtime(app2, RuntimeConfig(num_p_shards=1))
         except err:
             assert_equal(s_thr2.join(), Int32(0))
             raise Error(

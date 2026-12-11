@@ -16,17 +16,21 @@ from perno import (
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
-from perno.io.stream import AsyncRead, AsyncWrite, MemStream, read_exact
-from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
-from perno.io.traits import Io
-from perno.proactor import SimProactor
 from perno.spi import (
     AsyncClose,
+    AsyncRead,
+    AsyncWrite,
     AsyncWriteVectored,
+    Io,
+    MemStream,
+    OwnedReadHalf,
+    OwnedWriteHalf,
     Proactor,
     Runtime,
+    SimProactor,
     SplittableStream,
     iovec,
+    read_exact,
     with_default_runtime,
 )
 from perno_tls import (

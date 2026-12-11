@@ -13,11 +13,19 @@ from perno import (
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
-from perno.io.stream import AsyncRead, AsyncWrite, read_exact
-from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
-from perno.io.traits import Io
-from perno.proactor import SimProactor
-from perno.spi import AsyncClose, Proactor, Runtime, with_default_runtime
+from perno.spi import (
+    AsyncClose,
+    AsyncRead,
+    AsyncWrite,
+    Io,
+    OwnedReadHalf,
+    OwnedWriteHalf,
+    Proactor,
+    Runtime,
+    SimProactor,
+    read_exact,
+    with_default_runtime,
+)
 from perno_tls import (
     CertKeyPair,
     RootCertStore,

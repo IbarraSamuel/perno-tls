@@ -1,5 +1,5 @@
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import TcpStream
+from perno.spi import Io
 
 from perno_tls import ClosingMaybeTlsStream
 

@@ -4,7 +4,7 @@ from std.ffi import c_ulong
 from std.sys import size_of
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from perno.core.error import IoError
+from perno import IoError
 from perno_tls.error import (
     ERR_LIB_OFFSET,
     ERR_LIB_SSL,

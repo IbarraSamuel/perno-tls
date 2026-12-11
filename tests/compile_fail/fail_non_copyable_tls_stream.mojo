@@ -1,4 +1,4 @@
-from perno.io.tcp import TcpStream
+from perno import TcpStream
 
 from perno_tls import TlsStream
 

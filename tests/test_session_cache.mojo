@@ -10,8 +10,7 @@ from std.testing import (
     assert_true,
 )
 
-from perno.core.duration import Duration
-from perno.sys.thread import Thread
+from perno import Duration
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.certs import CertKeyPair, RootCertStore
 from perno_tls.config import (
@@ -47,6 +46,7 @@ from tests.support.test_certs import (
     VALID_NOT_BEFORE_SECS,
     server_chain_pem,
 )
+from tests.support.test_runtime import TestThread as Thread
 
 
 def _pump_bio_pair(

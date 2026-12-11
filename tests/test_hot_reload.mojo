@@ -12,8 +12,7 @@ from std.testing import (
 )
 
 from perno import FiberIo, SockAddr, sim_run
-from perno.proactor import SimProactor
-from perno.sys.thread import Thread
+from perno.spi import SimProactor
 from perno_tls import (
     TlsAcceptor,
     TlsConnector,
@@ -57,6 +56,7 @@ from tests.support.test_certs import (
     server_chain_pem,
     wildcard_chain_pem,
 )
+from tests.support.test_runtime import TestThread as Thread
 
 
 def _pump_bio_pair(
@@ -640,11 +640,16 @@ def test_acceptor_copy_shared_live_reload_strict_sni_resolver_and_ticket_key() r
                 )
 
                 # (c) Hot-reload acc_orig (NOT acc_shard directly!) to add *.example.com
+                assert_equal(acc_orig.reload_count(), UInt64(0))
+                assert_equal(acc_shard.reload_count(), UInt64(0))
                 var resolver2 = StaticCertResolver(default_pair.copy())
                 resolver2.add_entry("*.example.com", wild_pair.copy())
                 acc_orig.reload(
                     TlsServerConfig.from_resolver(resolver2, strict_sni=True)
                 )
+                assert_equal(acc_orig.reload_count(), UInt64(1))
+                assert_equal(acc_shard.reload_count(), UInt64(1))
+                assert_equal(acc_orig.ticket_rotation_count(), UInt64(0))
 
                 # acc_shard (held by listener) must immediately serve *.example.com!
                 var c3 = connector.connect_addr(io, addr, "sub.example.com")
@@ -653,6 +658,150 @@ def test_acceptor_copy_shared_live_reload_strict_sni_resolver_and_ticket_key() r
         return True
 
     assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def test_ticket_key_constant_time_name_matches() raises:
+    """Verifies constant-time `TicketKey.name_matches` (`BytePtr` & `Span`) and `secure_zero` deinit.
+    """
+    var raw = Array[UInt8, 80](fill=UInt8(0))
+    for i in range(80):
+        raw[i] = UInt8((i * 13 + 7) & 0xFF)
+    var key = TicketKey.from_bytes(Span(raw))
+
+    var matching = Array[UInt8, 16](fill=UInt8(0))
+    for i in range(16):
+        matching[i] = raw[i]
+
+    var m_ptr = Pointer(to=matching[0]).unsafe_origin_cast[MutUntrackedOrigin]()
+    assert_true(key.name_matches(m_ptr))
+    assert_true(key.name_matches(Span(matching)))
+
+    # Flip first byte
+    matching[0] ^= UInt8(0x01)
+    assert_false(key.name_matches(m_ptr))
+    assert_false(key.name_matches(Span(matching)))
+    matching[0] ^= UInt8(0x01)
+
+    # Flip middle byte
+    matching[7] ^= UInt8(0x80)
+    assert_false(key.name_matches(m_ptr))
+    assert_false(key.name_matches(Span(matching)))
+    matching[7] ^= UInt8(0x80)
+
+    # Flip last byte
+    matching[15] ^= UInt8(0xFF)
+    assert_false(key.name_matches(m_ptr))
+    assert_false(key.name_matches(Span(matching)))
+    matching[15] ^= UInt8(0xFF)
+    assert_true(key.name_matches(Span(matching)))
+
+    # Wrong-length spans return False
+    assert_false(key.name_matches(Span(matching)[0:0]))
+    assert_false(key.name_matches(Span(matching)[0:15]))
+    assert_false(key.name_matches(Span(raw)[0:17]))
+
+    _ = key^
+
+
+struct _CounterReaderArgs:
+    var acceptor: TlsAcceptor
+    var stop_flag: Atomic[UInt8]
+    var reads: UInt64
+    var monotonic_violation: UInt64
+
+    def __init__(out self, var acceptor: TlsAcceptor):
+        self.acceptor = acceptor^
+        self.stop_flag = Atomic[UInt8](UInt8(0))
+        self.reads = UInt64(0)
+        self.monotonic_violation = UInt64(0)
+
+
+def _counter_reader_worker(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var ctx = arg.unsafe_bitcast[_CounterReaderArgs]()
+    var last_rel = UInt64(0)
+    var last_rot = UInt64(0)
+    while ctx[].stop_flag.load[ordering=.acquire]() == UInt8(0):
+        var r = ctx[].acceptor.reload_count()
+        var t = ctx[].acceptor.ticket_rotation_count()
+        if r < last_rel or t < last_rot:
+            ctx[].monotonic_violation += UInt64(1)
+        last_rel = r
+        last_rot = t
+        ctx[].reads += UInt64(1)
+    return arg
+
+
+def test_acceptor_reload_and_ticket_rotation_counters() raises:
+    """Verifies cold-path wait-free `TlsAcceptor.{reload_count, ticket_rotation_count}` across copies and concurrent threads.
+    """
+    var backend = OpenSsl3Backend()
+    var pair_a = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var pair_b = CertKeyPair.from_pem_bytes(
+        ALT_CERT_PEM.as_bytes(),
+        ALT_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var acc_orig = TlsAcceptor(
+        TlsServerConfig(pair_a.copy()), backend=Optional(backend.copy())
+    )
+    var acc_shard = acc_orig.copy()
+
+    assert_equal(acc_orig.reload_count(), UInt64(0))
+    assert_equal(acc_orig.ticket_rotation_count(), UInt64(0))
+    assert_equal(acc_shard.reload_count(), UInt64(0))
+    assert_equal(acc_shard.ticket_rotation_count(), UInt64(0))
+
+    # Failed reload (invalid config: empty ALPN protocol) must NOT increment reload_count
+    var bad_cfg = TlsServerConfig(pair_a.copy())
+    bad_cfg.tls_config.alpn_protocols.append(String(""))
+    var reload_failed = False
+    try:
+        acc_orig.reload(bad_cfg^)
+    except:
+        reload_failed = True
+    assert_true(reload_failed)
+    assert_equal(acc_orig.reload_count(), UInt64(0))
+    assert_equal(acc_shard.reload_count(), UInt64(0))
+
+    # Spawn concurrent reader polling reload_count()/ticket_rotation_count() (TSan-verified)
+    var r_args = _CounterReaderArgs(acc_shard.copy())
+    var r_thr = Thread.spawn(
+        _counter_reader_worker,
+        Pointer(to=r_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    for _ in range(3):
+        var entries = List[SniEntry]()
+        entries.append(SniEntry("api.perno.test", pair_b.copy()))
+        acc_orig.reload(TlsServerConfig(pair_a.copy(), sni_entries=entries^))
+
+    var manual_key = TicketKey.generate(backend)
+    acc_orig.rotate_ticket_keys(manual_key^)
+    acc_shard.rotate_ticket_keys_random()
+
+    r_args.stop_flag.store[ordering=.release](UInt8(1))
+    assert_equal(r_thr.join(), Int32(0))
+    assert_equal(r_args.monotonic_violation, UInt64(0))
+
+    assert_equal(acc_orig.reload_count(), UInt64(3))
+    assert_equal(acc_shard.reload_count(), UInt64(3))
+    assert_equal(acc_orig.ticket_rotation_count(), UInt64(2))
+    assert_equal(acc_shard.ticket_rotation_count(), UInt64(2))
+
+    _ = r_args^
+    _ = acc_shard^
+    _ = acc_orig^
+    _ = pair_b^
+    _ = pair_a^
+    _ = backend^
 
 
 def main() raises:

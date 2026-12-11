@@ -43,7 +43,7 @@ def main() raises:
 
 - **Wait-free readers**: `TlsAcceptor.accept(...)` acquires an atomic-refcounted `AcceptorSnapshotGuard` without ever taking the reload `SpinLock`.
 - **Synchronous SNI callback & `strict_sni`**: `_sni_servername_cb` reads the pinned immutable `SniTableSnapshot` with zero allocations, zero locks, and zero exceptions. Set `strict_sni=True` to reject **both** unknown hostnames and missing SNI extensions with `SSL_AD_UNRECOGNIZED_NAME`.
-- **Shared live atomic hot reload**: `TlsAcceptor.copy()` shares the same refcounted `_AcceptorBox`, so calling `acceptor.reload(new_server_config)` on one handle updates every shard's listener live. `reload()` builds the new `SniTableSnapshot` completely off-lock, atomically swaps the pointer under `perno.spi.SpinLock`, drains in-progress acquires, and releases the old snapshot once active connections close.
+- **Shared live atomic hot reload & wait-free counters**: `TlsAcceptor.copy()` shares the same refcounted `_AcceptorBox`, so calling `acceptor.reload(new_server_config)` on one handle updates every shard's listener live. `reload()` builds the new `SniTableSnapshot` completely off-lock, atomically swaps the pointer under `perno.spi.SpinLock`, drains in-progress acquires, and releases the old snapshot once active connections close. Observability scrapers can poll wait-free `acceptor.reload_count()` and `acceptor.ticket_rotation_count()` (`UInt64`, zero hot-path instructions) across any `TlsAcceptor.copy()`.
 - **Preserved ticket keys**: `TlsAcceptor.reload(...)` preserves the active `TicketKeyRing` so in-flight client session tickets continue resuming seamlessly across certificate rotations.
 
 ```mojo
@@ -97,7 +97,7 @@ def main():
 
 ## 3. Stateless Session Ticket Rotation (`TicketKey` / `TicketKeyRing`)
 
-`TicketKey` holds an 80-byte `[name(16) || aes_256(32) || hmac_sha256(32)]` key (`TicketKey.generate()` or `TicketKey.from_bytes(...)`) and zeroes its fields on `__deinit__`. Server contexts also set `SSL_SESS_CACHE_OFF` to avoid OpenSSL's redundant stateful server-side cache when stateless tickets are active. `TlsAcceptor.rotate_ticket_keys(new_primary)` or `acceptor.rotate_ticket_keys_random()` promotes a new primary encryption key while retaining up to 4 previous decryption keys (returning `2` from OpenSSL's EVP ticket callback so clients automatically renew tickets under the new primary key):
+`TicketKey` holds an 80-byte `[name(16) || aes_256(32) || hmac_sha256(32)]` key (`TicketKey.generate()` or `TicketKey.from_bytes(...)`), zeroes its fields via `perno.spi.secure_zero` on `__deinit__`, and compares 16-byte key names in constant time via `perno.spi.constant_time_eq`. Server contexts also set `SSL_SESS_CACHE_OFF` to avoid OpenSSL's redundant stateful server-side cache when stateless tickets are active. `TlsAcceptor.rotate_ticket_keys(new_primary)` or `acceptor.rotate_ticket_keys_random()` promotes a new primary encryption key while retaining up to 4 previous decryption keys (returning `2` from OpenSSL's EVP ticket callback so clients automatically renew tickets under the new primary key):
 
 ```mojo
 from std.collections import Array

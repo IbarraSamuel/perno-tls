@@ -26,7 +26,7 @@
 
 ## Security Policy Summary
 
-| Policy | Default in `v0.1` | Notes |
+| Policy | Default in `v0.2` | Notes |
 | :--- | :--- | :--- |
 | **Protocol Versions** | TLS 1.2 + TLS 1.3 (1.3 preferred) | Opt into `TlsProtocolPreset.TLS_1_3_ONLY` or set `min_version` / `max_version` |
 | **TLS 1.2 Ciphers** | ECDHE + AEAD-only (`AES-GCM` / `CHACHA20-POLY1305`) | Never OpenSSL `DEFAULT`; TLS 1.3 defaults to `TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256` |
@@ -45,7 +45,7 @@ Add `perno-tls` to your `pixi.toml` directly from GitHub. `pixi-build-mojo` comp
 ```toml
 [workspace]
 name = "my-tls-service"
-version = "0.1.0"
+version = "0.2.0"
 channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]

@@ -24,11 +24,7 @@ from perno import (
     TcpStream,
 )
 from perno.bytes import Bytes
-from perno.io.stream import AsyncRead, AsyncWrite, read_exact
-from perno.io.traits import Io
-from perno.sched import RuntimeApp
-from perno.spi import Proactor, Runtime, with_default_runtime
-from perno.sys.thread import Thread
+from perno.spi import AsyncRead, AsyncWrite, Io, Proactor, Runtime, read_exact
 from perno_tls import (
     CertKeyPair,
     RootCertStore,
@@ -63,6 +59,11 @@ from tests.support.test_certs import (
     WILDCARD_KEY_PEM,
     server_chain_pem,
     wildcard_chain_pem,
+)
+from tests.support.test_runtime import (
+    LiveRuntimeApp,
+    TestThread as Thread,
+    run_live_runtime,
 )
 
 
@@ -160,7 +161,7 @@ def _run_poison_abort_cycle[
     _ = s_sess^
 
 
-struct _LifecycleBatchApp(RuntimeApp):
+struct _LifecycleBatchApp(LiveRuntimeApp):
     comptime Result = Bool
     var warmup_cycles: Int
     var total_cycles: Int
@@ -366,7 +367,7 @@ def _run_lifecycle_batch(
         spy_ptr,
         delta_ptr,
     )
-    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    assert_true(run_live_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = delta_ptr
     _ = spy_ptr
     _ = s_ctrl_ptr
@@ -429,7 +430,7 @@ struct _TsanServerArgs:
         self.accepted = Atomic[UInt64](UInt64(0))
 
 
-struct _TsanServerApp(RuntimeApp):
+struct _TsanServerApp(LiveRuntimeApp):
     comptime Result = Bool
     var ctx: MutPointer[_TsanServerArgs, MutUntrackedOrigin]
 
@@ -475,7 +476,7 @@ def _tsan_server_worker(
     var ctx = arg.unsafe_bitcast[_TsanServerArgs]()
     try:
         var app = _TsanServerApp(ctx)
-        _ = with_default_runtime(app, RuntimeConfig(num_p_shards=1))
+        _ = run_live_runtime(app, RuntimeConfig(num_p_shards=1))
     except:
         pass
     return arg
@@ -496,7 +497,7 @@ struct _TsanClientArgs:
         self.ok_count = Atomic[UInt64](UInt64(0))
 
 
-struct _TsanClientApp(RuntimeApp):
+struct _TsanClientApp(LiveRuntimeApp):
     comptime Result = Bool
     var ctx: MutPointer[_TsanClientArgs, MutUntrackedOrigin]
 
@@ -531,7 +532,7 @@ def _tsan_client_worker(
     var ctx = arg.unsafe_bitcast[_TsanClientArgs]()
     try:
         var app = _TsanClientApp(ctx)
-        _ = with_default_runtime(app, RuntimeConfig(num_p_shards=1))
+        _ = run_live_runtime(app, RuntimeConfig(num_p_shards=1))
     except:
         pass
     return arg
@@ -586,7 +587,7 @@ def _tsan_reload_worker(
     return arg
 
 
-struct _TsanWakeApp(RuntimeApp):
+struct _TsanWakeApp(LiveRuntimeApp):
     comptime Result = Bool
     var bound_port: Int32
     var connector: TlsConnector
@@ -710,13 +711,17 @@ def test_multithread_tsan_acceptor_reload_and_shared_connector() raises:
             bound_port,
             connector.copy(),
         )
-        _ = with_default_runtime(wake_app, RuntimeConfig(num_p_shards=1))
+        _ = run_live_runtime(wake_app, RuntimeConfig(num_p_shards=1))
     except:
         pass
     assert_equal(srv_thr.join(), Int32(0))
 
     assert_equal(total_ok, UInt64(32))
-    assert_true(rel_args.reloads.load[ordering=.acquire]() >= UInt64(1))
+    var total_ops = rel_args.reloads.load[ordering=.acquire]()
+    assert_true(total_ops >= UInt64(1))
+    assert_equal(
+        acceptor.reload_count() + acceptor.ticket_rotation_count(), total_ops
+    )
     connector.clear_cache()
 
 
@@ -843,12 +848,12 @@ def test_multithread_tsan_multi_server_shards_tickets() raises:
     srv2.stop_flag.store[ordering=.release](UInt8(1))
     try:
         var w1 = _TsanWakeApp(p1, connector.copy())
-        _ = with_default_runtime(w1, RuntimeConfig(num_p_shards=1))
+        _ = run_live_runtime(w1, RuntimeConfig(num_p_shards=1))
     except:
         pass
     try:
         var w2 = _TsanWakeApp(p2, connector.copy())
-        _ = with_default_runtime(w2, RuntimeConfig(num_p_shards=1))
+        _ = run_live_runtime(w2, RuntimeConfig(num_p_shards=1))
     except:
         pass
 
@@ -858,7 +863,15 @@ def test_multithread_tsan_multi_server_shards_tickets() raises:
     assert_equal(total_ok, UInt64(48))
     assert_true(srv1.accepted.load[ordering=.acquire]() >= UInt64(24))
     assert_true(srv2.accepted.load[ordering=.acquire]() >= UInt64(24))
-    assert_true(rel_args.reloads.load[ordering=.acquire]() >= UInt64(1))
+    var total_ops = rel_args.reloads.load[ordering=.acquire]()
+    assert_true(total_ops >= UInt64(1))
+    assert_equal(
+        acceptor.reload_count() + acceptor.ticket_rotation_count(), total_ops
+    )
+    assert_equal(srv1.acceptor.reload_count(), acceptor.reload_count())
+    assert_equal(
+        srv2.acceptor.ticket_rotation_count(), acceptor.ticket_rotation_count()
+    )
     connector.clear_cache()
     _ = cli1^
     _ = cli2^

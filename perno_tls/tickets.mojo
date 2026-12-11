@@ -3,9 +3,8 @@
 from std.collections import Array
 from std.ffi import c_int, c_size_t, c_uint
 from std.memory import Pointer
-from std.sys import inlined_assembly
 
-from perno.spi import Send, Sync
+from perno.spi import Send, Sync, constant_time_eq, secure_zero
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.error import TlsError
 from perno_tls.ffi.openssl3 import (
@@ -23,15 +22,6 @@ comptime TICKET_KEY_NAME_LEN: Int = 16
 comptime TICKET_KEY_AES_LEN: Int = 32
 comptime TICKET_KEY_HMAC_LEN: Int = 32
 comptime TICKET_KEY_TOTAL_LEN: Int = 80
-
-
-@inline(.always)
-def _zero_array[N: Int](mut arr: Array[UInt8, N]):
-    for i in range(N):
-        arr[i] = UInt8(0)
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](Pointer(to=arr[0]).unsafe_bitcast[NoneType]())
 
 
 struct TicketKey(Copyable, Deinitable, Movable, Send):
@@ -57,9 +47,9 @@ struct TicketKey(Copyable, Deinitable, Movable, Send):
         self.hmac_key = copy.hmac_key.copy()
 
     def __deinit__(deinit self):
-        _zero_array(self.name)
-        _zero_array(self.aes_key)
-        _zero_array(self.hmac_key)
+        secure_zero(Span(self.name))
+        secure_zero(Span(self.aes_key))
+        secure_zero(Span(self.hmac_key))
 
     @staticmethod
     def generate() raises TlsError -> Self:
@@ -121,10 +111,17 @@ struct TicketKey(Copyable, Deinitable, Movable, Send):
         return Self(name^, aes_key^, hmac_key^)
 
     def name_matches(self, key_name: BytePtr) -> Bool:
-        for i in range(TICKET_KEY_NAME_LEN):
-            if self.name[i] != key_name[unsafe_offset=i]:
-                return False
-        return True
+        """Constant-time 16-byte key-name comparison via `perno.spi.constant_time_eq`.
+        """
+        var candidate = Span[mut=False, UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=key_name.as_imm(), length=TICKET_KEY_NAME_LEN
+        )
+        return constant_time_eq(Span(self.name), candidate)
+
+    def name_matches(self, key_name: Span[mut=False, UInt8, _]) -> Bool:
+        """Constant-time key-name comparison against a byte span via `perno.spi.constant_time_eq`.
+        """
+        return constant_time_eq(Span(self.name), key_name)
 
 
 def _cleanse_ticket_key(ref lib: OpenSslLib, mut k: TicketKey):

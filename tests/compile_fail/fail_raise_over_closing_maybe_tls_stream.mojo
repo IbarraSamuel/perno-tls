@@ -1,6 +1,5 @@
-from perno.core.error import IoError
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import IoError, TcpStream
+from perno.spi import Io
 
 from perno_tls import ClosingMaybeTlsStream
 

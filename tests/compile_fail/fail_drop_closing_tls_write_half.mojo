@@ -1,5 +1,4 @@
-from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf
-from perno.io.traits import Io
+from perno.spi import Io, OwnedReadHalf, OwnedWriteHalf
 
 from perno_tls import ClosingTlsWriteHalf
 

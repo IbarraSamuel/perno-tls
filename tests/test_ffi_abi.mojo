@@ -6,7 +6,7 @@ from std.memory import Pointer
 from std.os import getenv
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from perno.core.traits import Send, Sync
+from perno.spi import Send, Sync
 from perno_tls import PERNO_TLS_VERSION
 from perno_tls.backend import OpenSsl3Backend, TlsBackend
 from perno_tls.error import TlsError
@@ -39,7 +39,7 @@ from perno_tls.ffi import (
 
 
 def test_abi_and_version() raises:
-    assert_equal(PERNO_TLS_VERSION, "0.1.0")
+    assert_equal(PERNO_TLS_VERSION, "0.2.0")
     verify_openssl_abi()
     comptime assert conforms_to(OpenSsl3Backend, TlsBackend)
     comptime assert conforms_to(OpenSsl3Backend, Send)

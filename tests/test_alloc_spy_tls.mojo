@@ -16,9 +16,7 @@ from std.testing import TestSuite, assert_equal, assert_true
 
 from perno import FiberIo, RuntimeConfig, SockAddr, TcpListener, TcpStream
 from perno.bytes import BufChain, Bytes
-from perno.io.stream import read_exact
-from perno.sched import RuntimeApp
-from perno.spi import Proactor, Runtime, with_default_runtime
+from perno.spi import Proactor, Runtime, read_exact
 from perno_tls import (
     CertKeyPair,
     MaybeTlsStream,
@@ -32,6 +30,7 @@ from perno_tls import (
     TlsServerConfig,
 )
 from tests.support.alloc_spy_guard import AllocSpy
+from tests.support.test_runtime import LiveRuntimeApp, run_live_runtime
 from tests.support.test_certs import (
     CA_CERT_PEM,
     SERVER_KEY_PEM,
@@ -511,7 +510,7 @@ def _run_zero_steady_state_maybe_tls[
     return rt.run_fiber(_entry)
 
 
-struct _AllocSpyApp(RuntimeApp):
+struct _AllocSpyApp(LiveRuntimeApp):
     comptime Result = Bool
     var mode: Int
     var spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin]
@@ -536,7 +535,7 @@ def test_alloc_spy_zero_steady_state_tls_stream() raises:
     var spy = AllocSpy()
     var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
     var app = _AllocSpyApp(0, spy_ptr)
-    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    assert_true(run_live_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
 
 
@@ -544,7 +543,7 @@ def test_alloc_spy_zero_steady_state_split_halves() raises:
     var spy = AllocSpy()
     var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
     var app = _AllocSpyApp(1, spy_ptr)
-    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    assert_true(run_live_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
 
 
@@ -552,7 +551,7 @@ def test_alloc_spy_zero_steady_state_maybe_tls() raises:
     var spy = AllocSpy()
     var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
     var app = _AllocSpyApp(2, spy_ptr)
-    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    assert_true(run_live_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
 
 

@@ -26,8 +26,7 @@ from perno import (
     run,
 )
 from perno.bytes import BufChain, Bytes
-from perno.io.stream import read_exact
-from perno.proactor import DefaultProactor
+from perno.spi import DefaultProactor, read_exact
 from perno_tls import (
     CertKeyPair,
     RootCertStore,

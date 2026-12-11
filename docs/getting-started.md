@@ -13,7 +13,7 @@ Add `perno-tls` to your `pixi.toml` using `pixi-build-mojo`:
 ```toml
 [workspace]
 name = "my-tls-app"
-version = "0.1.0"
+version = "0.2.0"
 channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]

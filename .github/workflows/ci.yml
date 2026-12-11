@@ -505,7 +505,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno" dist-conda
           git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
-          git -C "$RUNNER_TEMP/_perno" checkout 6a7602876f91839944de0cf213e66b7d03b66d2f
+          git -C "$RUNNER_TEMP/_perno" checkout f5f8a81c06da0c534202d2e49bf2502c3ac63f48
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
@@ -548,7 +548,9 @@ jobs:
           deps = data.get("depends", [])
           assert any(d.startswith("openssl >=3.0,<4") for d in deps), f"missing openssl >=3.0,<4 in {deps}"
           assert any(d == "ca-certificates" or d.startswith("ca-certificates ") for d in deps), f"missing ca-certificates in {deps}"
-          assert any(d == "perno" or d.startswith("perno ") for d in deps), f"missing perno in {deps}"
+          assert any(d.startswith("perno >=0.2.0,<0.3") for d in deps), f"missing perno >=0.2.0,<0.3 in {deps}"
+          for forbidden in ("zstd", "libbrotli", "perno-compress", "perno-ws", "mojn"):
+              assert not any(d == forbidden or d.startswith(forbidden + " ") or d.startswith(forbidden + "-") for d in deps), f"unexpected dependency {forbidden} in {deps}"
           print("Verified runtime dependencies:", deps)
           PY
 
@@ -603,7 +605,7 @@ jobs:
           cat <<EOF > "$CONSUMER_DIR/pixi.toml"
           [workspace]
           name = "perno-tls-github-consumer"
-          version = "0.1.0"
+          version = "0.2.0"
           channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
           platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
           preview = ["pixi-build"]

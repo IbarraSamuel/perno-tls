@@ -16,17 +16,19 @@ from perno import (
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
-from perno.io.stream import (
+from perno.spi import (
     AsyncRead,
     AsyncWrite,
+    Io,
     MemStream,
+    Proactor,
+    Runtime,
+    SimProactor,
+    StreamHandle,
     read_exact,
+    with_default_runtime,
     write_all,
 )
-from perno.io.tcp import StreamHandle
-from perno.io.traits import Io
-from perno.proactor import SimProactor
-from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_tls import (
     CertKeyPair,
     ClientAuthMode,
