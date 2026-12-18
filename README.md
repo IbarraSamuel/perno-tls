@@ -20,7 +20,7 @@
 | **Tier 1** *(Application Prelude)* | `perno_tls` | `TlsAcceptor`, `TlsConnector`, `TlsListener`, `TlsIncoming`, `TlsStream`, `ClosingTlsStream`, `TlsReadHalf`/`TlsWriteHalf`, `MaybeTlsStream`, `ClosingMaybeTlsStream`, `TlsConnectionInfo`, `CertKeyPair`, `RootCertStore`, `OcspResponse`, `SniEntry`, `StaticCertResolver`, `TlsConfig`, `TlsServerConfig`, `TlsClientConfig`, `TlsVersion`, `TlsProtocolPreset`, `ClientAuthMode`, `TlsVerifyMode`, `SessionCacheConfig`, `TicketKey`, `TlsError`, `TlsErrorContext` (`43` symbols, `<= 45` gated by `pixi run test-prelude`) | Zero vtables, linear `Closing*` safety, `alloc_spy == 0` steady-state read/write |
 | **Tier 2** *(Systems Interface)* | `perno_tls.spi` | `TlsSession`, `BioPair`, `TlsIoStep`, `TlsClockHook`, `TlsBackend`, `OpenSsl3Backend`, `OpenSslLib`, `SessionCache`, `TicketKeyRing`, `SniTableSnapshot`, `AcceptorSnapshotGuard`, `ServerSnapshotController`, `ClientSslCtxOwner`, `TlsLastError` | Sans-I/O pure byte-buffer pump & OpenSSL 3.x lifecycle internals |
 | **Tier 3** *(Experimental)* | `perno_tls.experimental` | `OpenSslVersionInfo`, `probe_openssl_version_info()`, `TlsRuntimeStats` | Runtime OpenSSL 3.x diagnostics & opt-in zero-global counters |
-| **Internal** | `perno_tls._compat` | `PERNO_TLS_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`, stdlib compat shims | Private nightly compiler/stdlib isolation |
+| **Internal** | `perno_tls._compat` | `PERNO_TLS_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`, stdlib compat shims | Private Mojo `1.3.0` compiler/stdlib compatibility shim |
 
 ---
 
@@ -207,37 +207,37 @@ pixi run format               # Format perno_tls, tests, examples & bench with m
 
 ## Comparative Benchmarks (`-O3`, `alloc_spy == 0`)
 
-Measured on **macOS `osx-arm64`** (loopback TCP, **TLS 1.3 `TLS_AES_256_GCM_SHA384`**, **OpenSSL `3.6.5`**, tested toolchain `==1.3.0`) comparing [`bench/bench_tls.mojo`](bench/bench_tls.mojo) (`perno-tls` and plain `perno` `TcpStream` at `-O3`) against [`bench/bench_openssl_c.c`](bench/bench_openssl_c.c) (OpenSSL C at `-O3`).
+Measured on **macOS `osx-arm64` (Apple M1)** on **2026-12-18** (median of 3 quiet-host interleaved runs, loopback TCP, **TLS 1.3 `TLS_AES_256_GCM_SHA384`**, **OpenSSL `3.6.5`**, **Mojo `1.3.0 (421b1046)`**) comparing [`bench/bench_tls.mojo`](bench/bench_tls.mojo) (`perno-tls` and plain `perno` `TcpStream` at `-O3`, single-core cooperative client + server fibers) against [`bench/bench_openssl_c.c`](bench/bench_openssl_c.c) (OpenSSL C at `-O3`, 2 OS threads: client + `pthread` server).
 
 ### 1. Bulk Streaming Throughput (16 MiB)
 
-| Workload / Chunk Size | Plain `TcpStream` | `perno-tls` (`-O3`) | OpenSSL C (`-O3`) | Notes |
+| Workload / Chunk Size | Plain `TcpStream` *(1-core)* | `perno-tls` (`-O3`, *1-core*) | OpenSSL C (`-O3`, *2-thread*) | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| **16 KiB chunks** | `2433.46 MiB/s` | **`1567.09 MiB/s`** | `1420.96 MiB/s` | **`+10.3%`** over OpenSSL C (`BIO_nread0`/`BIO_nwrite0`) |
-| **64 KiB chunks** | `3491.16 MiB/s` | **`1573.72 MiB/s`** | `2052.20 MiB/s` | Zero-alloc `BioPair` ring I/O |
-| **`BufChain` 4 × 4 KiB** | — | **`1334.56 MiB/s`** | — | Stack `iovec` coalescing into `wbio` |
-| **`BufChain` 4 × 16 KiB** | — | **`1698.51 MiB/s`** | — | `+7.9%` over single-slice 64 KiB |
+| **16 KiB chunks** | `5716.33 MiB/s` | **`1549.04 MiB/s`** | `2754.82 MiB/s` | Zero-alloc `BioPair` ring I/O (`~3.0 GiB/s` aggregate encrypt+decrypt on 1 core) |
+| **64 KiB chunks** | `7835.46 MiB/s` | **`1652.21 MiB/s`** | `2663.56 MiB/s` | Zero-alloc `BioPair` ring I/O (`BIO_nread0`/`BIO_nwrite0`) |
+| **`BufChain` 4 × 4 KiB** | — | **`1541.57 MiB/s`** | — | Stack `iovec` coalescing into `wbio` |
+| **`BufChain` 4 × 16 KiB** | — | **`1689.55 MiB/s`** | — | `+2.3%` over single-slice 64 KiB |
 
 ### 2. Small-Payload Ping-Pong Latency (`n = 1000`)
 
 | Payload Size | Plain `TcpStream` (`p50` / `p99`) | `perno-tls` (`p50` / `p99`) | OpenSSL C (`-O3`, `p50` / `p99`) |
 | :--- | :---: | :---: | :---: |
-| **64 B** *(HTTP/2 frames / RPC)* | `22.0 µs` / `69.0 µs` | **`24.0 µs` / `42.0 µs`** | `24.0 µs` / `34.0 µs` |
-| **1024 B** | `19.0 µs` / `32.0 µs` | **`26.0 µs` / `43.0 µs`** | `25.0 µs` / `34.0 µs` |
+| **64 B** *(HTTP/2 frames / RPC)* | `19.0 µs` / `35.0 µs` | **`24.0 µs` / `47.0 µs`** | `24.0 µs` / `39.0 µs` |
+| **1024 B** | `20.0 µs` / `30.0 µs` | **`26.0 µs` / `34.0 µs`** | `26.0 µs` / `37.0 µs` |
 
 ### 3. Handshake Latency (`n = 200`, Full TLS 1.3 vs. Resumed Ticket)
 
 | Handshake Mode | `perno-tls` (`p50` / `p99`) | OpenSSL C (`-O3`, `p50` / `p99`) |
 | :--- | :---: | :---: |
-| **Full TLS 1.3** *(handshake-only)* | **`597.0 µs` / `693.0 µs`** | `601.0 µs` / `765.0 µs` |
-| **Full TLS 1.3** *(TCP + handshake)* | **`644.0 µs` / `762.0 µs`** | `631.0 µs` / `807.0 µs` |
-| **Resumed Session Ticket** *(handshake-only)* | **`378.0 µs` / `453.0 µs`** | `370.0 µs` / `400.0 µs` |
-| **Resumed Session Ticket** *(TCP + handshake)* | **`436.0 µs` / `544.0 µs`** | `402.0 µs` / `435.0 µs` |
+| **Full TLS 1.3** *(handshake-only)* | **`606.0 µs` / `754.0 µs`** | `607.0 µs` / `791.0 µs` |
+| **Full TLS 1.3** *(TCP + handshake)* | **`652.0 µs` / `822.0 µs`** | `638.0 µs` / `852.0 µs` |
+| **Resumed Session Ticket** *(handshake-only)* | **`398.0 µs` / `483.0 µs`** | `376.0 µs` / `420.0 µs` |
+| **Resumed Session Ticket** *(TCP + handshake)* | **`460.0 µs` / `594.0 µs`** | `407.0 µs` / `461.0 µs` |
 
 ```bash
 # Reproduce Mojo benchmarks (`plain TcpStream` + `perno-tls`)
 pixi run bench-tls
 
-# Reproduce OpenSSL C reference benchmarks
-pixi run sh -c 'cc -O3 -I"$CONDA_PREFIX/include" -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" bench/bench_openssl_c.c -lssl -lcrypto -pthread -o /tmp/bench_openssl_c && /tmp/bench_openssl_c && rm -f /tmp/bench_openssl_c'
+# Reproduce OpenSSL C reference benchmarks (matched 16 MiB / n=1000 / n=200)
+pixi run sh -c 'cc -O3 -I"$CONDA_PREFIX/include" -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" bench/bench_openssl_c.c -lssl -lcrypto -pthread -o /tmp/bench_openssl_c && /tmp/bench_openssl_c --bulk-mb 16 --ping-iters 1000 --hs-iters 200 && rm -f /tmp/bench_openssl_c'
 ```

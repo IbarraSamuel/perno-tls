@@ -4,6 +4,40 @@ All notable changes to Perno-TLS are documented in this file.
 Perno-TLS follows semantic versioning across lockstep `0.x` ecosystem releases
 (`perno`, `perno-tls`, `perno-http`, `perno-web`).
 
+## [Unreleased]
+
+### Changed
+
+- **Stable Mojo `1.3.0` (`421b1046`) Toolchain Upgrade**:
+  - Switched Conda packaging to the stable `https://conda.modular.com/max/`
+    channel and exact-pinned `mojo ==1.3.0` / `mojo-compiler ==1.3.0` across
+    `pixi.toml`, `pixi.lock`, `conda.recipe/recipe.yaml`, GitHub Actions CI,
+    `perno_tls._compat`, and documentation.
+  - Updated pinned upstream `perno` (`0.2.0`) to
+    `d839428eb5e2684244b9b1ed4fa287af25576ca0`.
+- **Mojo `1.3.0` Language & Compiler Compatibility**:
+  - Migrated `TlsVersion`, `TlsProtocolPreset`, `ClientAuthMode`,
+    `TlsVerifyMode`, and `SessionCacheMode` in `perno_tls/config.mojo` to
+    stabilized `enum` syntax.
+  - Updated `pop.global_alloc` `Pointer` constructors in
+    `perno_tls/backend/openssl3.mojo`, `perno_tls/context.mojo`, and
+    `perno_tls/ffi/openssl3.mojo` to use `kgen_pointer=`.
+  - Updated `OcspResponse.as_bytes` (`perno_tls/certs.mojo`) to return
+    `type_of(Span(self._der))` for Mojo `1.3.0` interior origins.
+- **Documentation & Benchmarks**:
+  - Updated compiler compatibility shim documentation across `README.md`,
+    `COMPATIBILITY.md`, and `DESIGN.md` for stable Mojo `1.3.0`.
+  - Refreshed comparative benchmarks (`bench/bench_tls.mojo` vs.
+    `bench/bench_openssl_c.c` at `-O3`, `alloc_spy == 0`) on Mojo `1.3.0`
+    (`421b1046`) and OpenSSL `3.6.5`.
+
+### Migration Notes (`0.2.0 -> Unreleased`)
+
+- No breaking API changes: Tier-1 `perno_tls` (`43 / 45` symbols) and Tier-2
+  `perno_tls.spi` signatures remain source-compatible.
+- Precompiled `.mojoc` artifacts now require exact-pinned
+  `mojo-compiler ==1.3.0` (`421b1046`) on `https://conda.modular.com/max/`.
+
 ## [0.2.0] - 2026-12-11
 
 100% source-additive release (`0` breaking changes to Tier-1 `perno_tls` or
