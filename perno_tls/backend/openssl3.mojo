@@ -35,7 +35,7 @@ def _shared_backend_lock_slot() -> (
     MutPointer[Atomic[UInt64], MutUntrackedOrigin]
 ):
     var raw = Pointer[UInt64, MutUntrackedOrigin](
-        _mlir_value=__mlir_op.`pop.global_alloc`[
+        kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_shared_backend_lock"](),
             count=Int(1).__mlir_index__(),
             _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
@@ -51,7 +51,7 @@ def _shared_backend_ptr_slot() -> (
     MutPointer[Atomic[UInt64], MutUntrackedOrigin]
 ):
     var raw = Pointer[UInt64, MutUntrackedOrigin](
-        _mlir_value=__mlir_op.`pop.global_alloc`[
+        kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_shared_backend_ptr"](),
             count=Int(1).__mlir_index__(),
             _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,

@@ -2,7 +2,7 @@
 
 This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility matrix, Mojo nightly `.mojoc` packaging rules, TLS 1.2/1.3 security defaults, three-tier API stability contract, v0.1 vs. v0.2 scope boundaries, and downstream consumption workflows.
 
-`perno-tls` is a **performance-first, Sans-I/O + Layer-1 `FiberIo` TLS 1.2/1.3 package** built on OpenSSL 3.x and [`perno`](https://github.com/IbarraSamuel/perno) (`0.2.0`, `f5f8a81c06da0c534202d2e49bf2502c3ac63f48`), designed as the TLS bridge between `perno` and `perno-http`.
+`perno-tls` is a **performance-first, Sans-I/O + Layer-1 `FiberIo` TLS 1.2/1.3 package** built on OpenSSL 3.x and [`perno`](https://github.com/IbarraSamuel/perno) (`0.2.0`, `d839428eb5e2684244b9b1ed4fa287af25576ca0`), designed as the TLS bridge between `perno` and `perno-http`.
 
 ---
 
@@ -18,8 +18,8 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 
 ### Mojo Nightly ABI & `.mojoc` Exact-Pin Policy
 
-- **Pinned Mojo version**: `mojo ==1.3.0.dev2026120805` (exact nightly pin; tracked centrally via `TESTED_MOJO_MIN_VERSION` and `TESTED_MOJO_SNAPSHOT` in [`perno_tls/_compat/__init__.mojo`](perno_tls/_compat/__init__.mojo)).
-- **Pinned `perno` runtime**: `https://github.com/IbarraSamuel/perno` (`0.2.0`) at commit `f5f8a81c06da0c534202d2e49bf2502c3ac63f48`.
+- **Pinned Mojo version**: `mojo ==1.3.0` (exact pin; tracked centrally via `TESTED_MOJO_MIN_VERSION` and `TESTED_MOJO_SNAPSHOT` in [`perno_tls/_compat/__init__.mojo`](perno_tls/_compat/__init__.mojo)).
+- **Pinned `perno` runtime**: `https://github.com/IbarraSamuel/perno` (`0.2.0`) at commit `d839428eb5e2684244b9b1ed4fa287af25576ca0`.
 - **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive preserves non-elaborated IR and **requires an exact `mojo-compiler` version match** between build and consumption.
   - Downstream Pixi projects consuming `perno-tls` via `pixi-build-mojo` automatically build `perno_tls.mojoc` and `perno.mojoc` against the exact `mojo-compiler` resolved in their environment.
   - [`conda.recipe/recipe.yaml`](conda.recipe/recipe.yaml) pins `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
@@ -102,12 +102,12 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 [workspace]
 name = "my-tls-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "<commit-sha>" }
 # Or for a local checkout:
 # perno-tls = { path = "/path/to/perno-tls" }
@@ -123,7 +123,7 @@ pixi run mojo build --Werror -O3 main.mojo -o my-tls-app
 
 Verify both local and GitHub consumer flows via `pixi run test-pixi-build`.
 
-### B. Manual Precompiled `.mojoc` or `uv` Nightly Wheel Workflow
+### B. Manual Precompiled `.mojoc` or `uv` PyPI Wheel Workflow
 
 ```bash
 # Precompile `perno_tls.mojoc` locally (requires `perno.mojoc` on `-I` path)
@@ -131,23 +131,23 @@ pixi run build-package        # -> package/perno_tls.mojoc
 pixi run test-mojoc           # isolated /tmp consumer + alloc_spy == 0
 ```
 
-When using `uv` with Modular's nightly wheel index, ensure OpenSSL 3.x shared libraries and a CA bundle are installed on the host (`CONDA_PREFIX`, `SSL_CERT_FILE`, or OS paths) and precompile both `perno` and `perno_tls` with the exact same `mojo-compiler`.
+When using `uv` with the standard PyPI `mojo==1.3.0` wheel (`uv pip install "mojo==1.3.0"`), ensure OpenSSL 3.x shared libraries and a CA bundle are installed on the host (`CONDA_PREFIX`, `SSL_CERT_FILE`, or OS paths) and precompile both `perno` and `perno_tls` with the exact same `mojo-compiler`.
 
 ### C. Two-Step Local Conda Package Build (`rattler-build`)
 
-Because `perno` is pinned directly from GitHub (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`), build `perno` into `./dist-conda` first, then build `perno-tls` against `./dist-conda`:
+Because `perno` is pinned directly from GitHub (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), build `perno` into `./dist-conda` first, then build `perno-tls` against `./dist-conda`:
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout f5f8a81c06da0c534202d2e49bf2502c3ac63f48
+git -C /tmp/_perno checkout d839428eb5e2684244b9b1ed4fa287af25576ca0
 
 pixi exec rattler-build build \
   --recipe /tmp/_perno/conda.recipe/recipe.yaml \
-  -c https://conda.modular.com/max-nightly -c conda-forge \
+  -c https://conda.modular.com/max -c conda-forge \
   --output-dir dist-conda
 
 pixi exec rattler-build build \
   --recipe conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge \
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge \
   --output-dir dist-conda
 ```

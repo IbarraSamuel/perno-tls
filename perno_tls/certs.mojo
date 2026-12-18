@@ -410,7 +410,7 @@ struct OcspResponse(Copyable, Defaultable, Deinitable, Movable, Send, Sync):
         return Self(out^)
 
     @inline(.always)
-    def as_bytes(ref self) -> Span[UInt8, origin_of(self._der)]:
+    def as_bytes(ref self) -> type_of(Span(self._der)):
         return Span(self._der)
 
     @inline(.always)

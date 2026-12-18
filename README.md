@@ -46,12 +46,12 @@ Add `perno-tls` to your `pixi.toml` directly from GitHub. `pixi-build-mojo` comp
 [workspace]
 name = "my-tls-service"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "<commit-sha>" }
 # Or for a local checkout:
 # perno-tls = { path = "/path/to/perno-tls" }
@@ -63,7 +63,7 @@ pixi run mojo run --Werror main.mojo
 pixi run mojo build --Werror -O3 main.mojo -o my-tls-service
 ```
 
-See [`COMPATIBILITY.md`](COMPATIBILITY.md) for manual `.mojoc` builds, `uv` nightly environments, and two-step `rattler-build` `.conda` packaging.
+See [`COMPATIBILITY.md`](COMPATIBILITY.md) for manual `.mojoc` builds, `uv` PyPI environments, and two-step `rattler-build` `.conda` packaging.
 
 ---
 
@@ -181,7 +181,7 @@ def main():
 
 ## Build & Verification
 
-Requires Mojo `==1.3.0.dev2026120805` managed via `pixi` (pulling `openssl >=3.0,<4` and `ca-certificates` from `conda-forge`):
+Requires Mojo `==1.3.0` managed via `pixi` (pulling `openssl >=3.0,<4` and `ca-certificates` from `conda-forge`):
 
 ```bash
 # Run full unit, DST, OpenSSL interop, alloc_spy == 0, compile-fail, cross-compile, docs, prelude & .mojoc suite
@@ -207,7 +207,7 @@ pixi run format               # Format perno_tls, tests, examples & bench with m
 
 ## Comparative Benchmarks (`-O3`, `alloc_spy == 0`)
 
-Measured on **macOS `osx-arm64`** (loopback TCP, **TLS 1.3 `TLS_AES_256_GCM_SHA384`**, **OpenSSL `3.6.5`**, baseline captured on Mojo `1.3.0.dev2026120718`; current tested toolchain `==1.3.0.dev2026120805`) comparing [`bench/bench_tls.mojo`](bench/bench_tls.mojo) (`perno-tls` and plain `perno` `TcpStream` at `-O3`) against [`bench/bench_openssl_c.c`](bench/bench_openssl_c.c) (OpenSSL C at `-O3`).
+Measured on **macOS `osx-arm64`** (loopback TCP, **TLS 1.3 `TLS_AES_256_GCM_SHA384`**, **OpenSSL `3.6.5`**, tested toolchain `==1.3.0`) comparing [`bench/bench_tls.mojo`](bench/bench_tls.mojo) (`perno-tls` and plain `perno` `TcpStream` at `-O3`) against [`bench/bench_openssl_c.c`](bench/bench_openssl_c.c) (OpenSSL C at `-O3`).
 
 ### 1. Bulk Streaming Throughput (16 MiB)
 

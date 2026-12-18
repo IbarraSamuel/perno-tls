@@ -1,7 +1,7 @@
 [workspace]
 name = "perno-tls"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
@@ -24,19 +24,19 @@ path = "perno_tls"
 extra-args = ["--Werror"]
 
 [package.host-dependencies]
-mojo-compiler = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "f5f8a81c06da0c534202d2e49bf2502c3ac63f48" }
+mojo-compiler = "==1.3.0"
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
 
 [package.run-dependencies]
 openssl = ">=3.0,<4"
 ca-certificates = "*"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "f5f8a81c06da0c534202d2e49bf2502c3ac63f48" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 openssl = ">=3.0,<4"
 ca-certificates = "*"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "f5f8a81c06da0c534202d2e49bf2502c3ac63f48" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
 
 [tasks]
 format = "sh -c 'set -e; dirs=\"\"; for d in perno_tls tests examples bench; do if [ -d \"$d\" ]; then dirs=\"$dirs $d\"; fi; done; mojo format $dirs'"
@@ -184,12 +184,12 @@ cat <<EOF > "$TMP_DIR/pixi.toml"
 [workspace]
 name = "perno-tls-pixi-build-consumer"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-tls = { path = "$REPO_DIR" }
 EOF
 

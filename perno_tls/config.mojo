@@ -18,7 +18,7 @@ from perno_tls.ffi.openssl3 import TLS1_2_VERSION, TLS1_3_VERSION
 comptime KeylogCallbackFn = def(StringSpan) thin -> None
 
 
-__enum TlsVersion(Comparable, Equatable, TrivialRegisterPassable, Writable):
+enum TlsVersion(Comparable, Equatable, TrivialRegisterPassable, Writable):
     """Supported TLS protocol versions."""
 
     case TLS_1_2
@@ -73,7 +73,7 @@ __enum TlsVersion(Comparable, Equatable, TrivialRegisterPassable, Writable):
                 writer.write("TlsVersion.TLS_1_3")
 
 
-__enum TlsProtocolPreset(Equatable, TrivialRegisterPassable, Writable):
+enum TlsProtocolPreset(Equatable, TrivialRegisterPassable, Writable):
     """Protocol version policy preset."""
 
     case DEFAULT
@@ -91,7 +91,7 @@ __enum TlsProtocolPreset(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("TlsProtocolPreset.TLS_1_3_ONLY")
 
 
-__enum ClientAuthMode(Equatable, TrivialRegisterPassable, Writable):
+enum ClientAuthMode(Equatable, TrivialRegisterPassable, Writable):
     """Server-side mTLS client certificate verification policy."""
 
     case NONE
@@ -112,7 +112,7 @@ __enum ClientAuthMode(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("ClientAuthMode.REQUIRED")
 
 
-__enum TlsVerifyMode(Equatable, TrivialRegisterPassable, Writable):
+enum TlsVerifyMode(Equatable, TrivialRegisterPassable, Writable):
     """Client-side peer certificate verification policy."""
 
     case FULL
@@ -133,7 +133,7 @@ __enum TlsVerifyMode(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("TlsVerifyMode.INSECURE_SKIP_VERIFY")
 
 
-__enum SessionCacheMode(Equatable, TrivialRegisterPassable, Writable):
+enum SessionCacheMode(Equatable, TrivialRegisterPassable, Writable):
     """Client session cache concurrency mode across runtime shards."""
 
     case SHARED

@@ -1,8 +1,8 @@
 # `perno-tls` — Living Design & Architecture Specification (`DESIGN.md`)
 
 > **Repository**: `/Users/samuel/coding/mojo/perno-tls` (`https://github.com/IbarraSamuel/perno-tls`)  
-> **Mojo Baseline**: `Mojo 1.3.0.dev2026120805 (c785b827)` (`==1.3.0.dev2026120805`)  
-> **Pinned Runtime**: [`perno`](https://github.com/IbarraSamuel/perno) (`0.2.0`, `f5f8a81c06da0c534202d2e49bf2502c3ac63f48`, Apache-2.0)  
+> **Mojo Baseline**: `Mojo 1.3.0 (421b1046)` (`==1.3.0`)  
+> **Pinned Runtime**: [`perno`](https://github.com/IbarraSamuel/perno) (`0.2.0`, `d839428eb5e2684244b9b1ed4fa287af25576ca0`, Apache-2.0)  
 > **TLS Backend**: OpenSSL 3.x (`openssl >=3.0,<4` + `ca-certificates`)  
 > **Stability & Packaging Contract**: Three-tier API (`perno_tls`, `perno_tls.spi`, `perno_tls.experimental`, internal `perno_tls._compat`) — see [`COMPATIBILITY.md`](COMPATIBILITY.md)
 
