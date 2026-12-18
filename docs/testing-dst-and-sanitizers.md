@@ -2,7 +2,7 @@
 
 `perno-tls` applies the same deterministic verification gates as `perno`: `SimProactor` DST, live OpenSSL 3.x CLI interop, `alloc_spy == 0` steady-state checks, AddressSanitizer/UBSan/LeakSanitizer, ThreadSanitizer, Docker seccomp `epoll` (`LD-3`), compile-fail guards, and `.mojoc` consumer tests.
 
-> **Related Guides:** [Getting Started](getting-started.md) · [Security & Trust Store](security-and-trust.md) · [Architecture & I/O](architecture-and-io.md) · [Troubleshooting](troubleshooting.md)
+> **Related Guides:** [Getting Started](getting-started.md) · [Security & Trust Store](security-and-trust.md) · [Architecture & I/O](architecture-and-io.md) · [Benchmarks](benchmarks.md) · [Troubleshooting](troubleshooting.md) · [Compatibility](compatibility.md)
 
 ---
 
@@ -85,7 +85,7 @@ pixi run test-tsan
 pixi run test-interop       # Live OpenSSL 3.x s_client / s_server interop
 pixi run test-compile-fail  # Linear Closing*, handle escape, Copyable & Tier-1 guards
 pixi run test-cross         # Cross-target LLVM/ASM IR verification
-pixi run test-docs          # Compile all fenced mojo blocks in docs/*.md with --Werror
+pixi run test-docs          # Compile README.md, docs/*.md fenced blocks & examples/*.mojo with --Werror
 pixi run test-prelude       # Enforce <= 45 Tier-1 exports and zero SPI leaks
 pixi run test-mojoc         # Isolated precompiled .mojoc consumer + alloc_spy == 0
 pixi run test-pixi-build    # Fresh temp pixi-build-mojo consumer workspace

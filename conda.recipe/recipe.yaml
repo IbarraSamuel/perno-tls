@@ -47,9 +47,10 @@ tests:
 about:
   homepage: https://github.com/IbarraSamuel/perno-tls
   repository: https://github.com/IbarraSamuel/perno-tls
+  documentation: https://github.com/IbarraSamuel/perno-tls/tree/main/docs
   license: Apache-2.0
   license_file: LICENSE
-  summary: Performance-first TLS 1.2/1.3 package for Mojo built on OpenSSL 3.x and Perno.
+  summary: Zero-allocation OpenSSL 3.x TLS 1.2 & 1.3 transport for Mojo — mTLS, ALPN, SNI hot reload & deterministic simulation.
 
 extra:
   maintainers:

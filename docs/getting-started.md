@@ -2,7 +2,7 @@
 
 **Perno-TLS** (`perno_tls`) brings hardened, zero-allocation TLS 1.2 and 1.3 to [`perno`](https://github.com/IbarraSamuel/perno) using **OpenSSL 3.x** (`openssl >=3.0,<4`) and pure-memory BIO pairs.
 
-> **Related Guides:** [README](../README.md) · [Security & Trust Store](security-and-trust.md) · [Architecture & I/O](architecture-and-io.md) · [Server Features & Reload](server-features-and-reload.md) · [Testing, DST & Sanitizers](testing-dst-and-sanitizers.md) · [Troubleshooting](troubleshooting.md) · [Compatibility & Packaging](../COMPATIBILITY.md)
+> **Related Guides:** [README](../README.md) · [Security & Trust Store](security-and-trust.md) · [Architecture & I/O](architecture-and-io.md) · [Server Features & Reload](server-features-and-reload.md) · [Testing, DST & Sanitizers](testing-dst-and-sanitizers.md) · [Benchmarks](benchmarks.md) · [Troubleshooting](troubleshooting.md) · [Compatibility & Packaging](compatibility.md)
 
 ---
 
@@ -20,12 +20,12 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "<commit-sha>" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
 ```
 
 `pixi install` automatically compiles `perno_tls.mojoc` and `perno.mojoc`, links `openssl >=3.0,<4` and `ca-certificates`, and lets you run `pixi run mojo run --Werror main.mojo` with zero `-I` flags.
 
-`perno-tls` exports three stability tiers (see [`COMPATIBILITY.md`](../COMPATIBILITY.md)):
+`perno-tls` exports three stability tiers (see [`docs/compatibility.md`](compatibility.md)):
 
 - **`perno_tls` (Tier 1)**: Curated application prelude (`TlsAcceptor`, `TlsConnector`, `TlsListener`, `TlsIncoming`, `TlsStream`, `ClosingTlsStream`, `TlsReadHalf`, `TlsWriteHalf`, `MaybeTlsStream`, `ClosingMaybeTlsStream`, `TlsConnectionInfo`, `CertKeyPair`, `RootCertStore`, `OcspResponse`, `SniEntry`, `StaticCertResolver`, `TlsConfig`, `TlsServerConfig`, `TlsClientConfig`, `TicketKey`, `TlsError`, `TlsErrorContext`).
 - **`perno_tls.spi` (Tier 2)**: Sans-I/O & systems programming interface (`TlsSession`, `BioPair`, `TlsIoStep`, `TlsClockHook`, `TlsBackend`, `OpenSsl3Backend`, `OpenSslLib`, `SessionCache`, `TicketKeyRing`, `SniTableSnapshot`, `ServerSnapshotController`).
@@ -115,7 +115,9 @@ def main() raises:
 
 ## 4. Linear `ClosingTlsStream` & Off-Accept-Loop `TlsListener`
 
-`TlsListener.bind(io, addr, acceptor)` pairs a `TcpListener` with a `TlsAcceptor`. Calling `accept_incoming(io)` accepts the TCP socket and peer address without stalling the accept loop on the TLS handshake, returning a linear-friendly `TlsIncoming` ready to hand off to a worker fiber:
+`TlsListener.bind(io, addr, acceptor)` pairs a `TcpListener` with a `TlsAcceptor`. Calling `accept_incoming(io)` accepts the TCP socket and peer address without stalling the accept loop on the TLS handshake, returning a linear-friendly `TlsIncoming` ready to hand off to a worker fiber.
+
+> **Fiber Stack Sizing for TLS Workers:** `perno` defaults spawned fiber stacks to **64 KiB** (`65536` bytes), whereas OpenSSL 3.x X.509/handshake call frames plus `perno-tls`'s 16 KiB `write_chain` stack coalescing buffer can exceed 64 KiB under real certificate chains or `-O0` debug builds. In production servers spawning per-connection TLS fibers (e.g., `grp[].spawn(io, arg^, _worker, usable_stack_bytes=262144)` — see [`examples/tls_echo.mojo`](../examples/tls_echo.mojo)), pass **`usable_stack_bytes=262144` (256 KiB)**.
 
 ```mojo
 from std.collections import Array

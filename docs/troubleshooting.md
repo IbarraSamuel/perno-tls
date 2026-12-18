@@ -4,7 +4,7 @@
 
 Every compile-time recipe below maps to `tests/compile_fail/` (`pixi run test-compile-fail`).
 
-> **Related Guides:** [Getting Started](getting-started.md) · [Security & Trust Store](security-and-trust.md) · [Architecture & I/O](architecture-and-io.md) · [Compatibility](../COMPATIBILITY.md)
+> **Related Guides:** [Getting Started](getting-started.md) · [Security & Trust Store](security-and-trust.md) · [Architecture & I/O](architecture-and-io.md) · [Compatibility](compatibility.md)
 
 ---
 
@@ -398,3 +398,4 @@ def main():
 | **`IoError.INVAL` / `CONNABORTED` from `into_split(io)`** | Called `into_split(io)` on an un-handshaked, closed, or poisoned stream. | `into_split(io)` automatically aborts/closes the underlying FD before raising (zero FD leak); split only after handshake completion on healthy streams. |
 | **Stall after calling `abort_sync()` on live shard** | `abort_sync()` calls raw POSIX `close(fd)` without clearing the proactor's `ReadinessAdapter` state, so a subsequent socket reusing that FD number won't be re-armed in `kqueue`/`epoll`. | Use `abort_sync()` **only** in emergency post-runtime destructors when no `Io` handle exists; always call `.close(io)` or `.abort(io)` whenever `Io` is available. |
 | **`IoError.EPOLL_FALLBACK_REQUIRED` (`-1001`)** | Running under Docker seccomp where `io_uring_setup` is blocked (`LD-3`). | Set `PERNO_ALLOW_EPOLL_FALLBACK=1` or configure `ProactorConfig(allow_epoll_fallback=True)`. |
+| **Stack overflow / `SIGSEGV` inside spawned TLS fiber** | `perno` defaults spawned fiber stacks to **64 KiB**, which OpenSSL 3.x X.509/handshake call frames + `perno-tls`'s 16 KiB `write_chain` stack coalescing buffer can exhaust under multi-cert chains or `-O0` builds. | Pass `usable_stack_bytes=262144` (256 KiB) when spawning fibers that run TLS handshakes or `write_chain` (e.g., `grp[].spawn(io, arg^, _worker, usable_stack_bytes=262144)`). |

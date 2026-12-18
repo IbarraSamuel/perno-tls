@@ -1,9 +1,11 @@
-"""CI doc-snippet extractor & compiler (pure Mojo).
+"""CI doc-snippet & example compiler (pure Mojo).
 
-Extracts every fenced `mojo` code block across `docs/*.md` and verifies:
+Extracts every fenced `mojo` code block across `README.md` and `docs/*.md`, plus
+every standalone program in `examples/*.mojo`, and verifies:
   - Normal fenced `mojo` blocks compile cleanly via `mojo build --Werror`.
   - Blocks preceded by `<!-- doc-test: compile-fail -->` fail to compile cleanly.
   - Blocks preceded by `<!-- doc-test: fragment -->` are counted as syntax fragments.
+  - Every `examples/*.mojo` program compiles cleanly via `mojo build --Werror`.
 """
 
 from std.os import listdir, remove
@@ -20,18 +22,14 @@ def _cleanup_file(path: String):
             pass
 
 
-def _compile_doc_block(
-    doc_path: String,
-    block_idx: Int,
-    code: String,
+def _compile_file(
+    label: String,
+    src_path: String,
+    out_bin: String,
     expect_fail: Bool,
 ) raises:
-    var src_path = String(t"/tmp/perno_tls_doc_{block_idx}.mojo")
-    var out_bin = String(t"/tmp/perno_tls_doc_{block_idx}_bin")
     var marker = "__PERNO_TLS_DOC_EXIT__:"
     try:
-        with open(src_path, "w") as f:
-            f.write(code)
         var cmd = String(
             t"mojo build --Werror -O1 -I . {src_path} -o {out_bin}"
             t" 2>&1; echo \"{marker}$?\""
@@ -40,48 +38,64 @@ def _compile_doc_block(
         var parts = output.split(marker)
         assert_true(
             len(parts) >= 2,
-            String(
-                t"missing exit marker for {doc_path} block #{block_idx}:"
-                t" {output}"
-            ),
+            String(t"missing exit marker for {label}: {output}"),
         )
         var code_str = String(parts[len(parts) - 1]).strip()
         if expect_fail:
             assert_true(
                 code_str != "0",
                 String(
-                    t"expected compile-fail for {doc_path} block #{block_idx},"
-                    t" but build succeeded"
+                    t"expected compile-fail for {label}, but build succeeded"
                 ),
             )
             assert_true(
                 not exists(out_bin),
-                String(
-                    t"compile-fail {doc_path} block #{block_idx} produced"
-                    t" binary"
-                ),
+                String(t"compile-fail {label} produced binary"),
             )
         else:
             assert_true(
                 code_str == "0",
                 String(
-                    t"doc snippet failed to compile ({doc_path} block"
-                    t" #{block_idx}, exit {code_str}):\n{output}"
+                    t"snippet/example failed to compile ({label},"
+                    t" exit {code_str}):\n{output}"
                 ),
             )
     finally:
-        _cleanup_file(src_path)
         _cleanup_file(out_bin)
 
 
+def _compile_doc_block(
+    doc_path: String,
+    block_idx: Int,
+    code: String,
+    expect_fail: Bool,
+) raises:
+    var src_path = String(t"/tmp/perno_tls_doc_{block_idx}.mojo")
+    var out_bin = String(t"/tmp/perno_tls_doc_{block_idx}_bin")
+    var label = String(t"{doc_path} block #{block_idx}")
+    try:
+        with open(src_path, "w") as f:
+            f.write(code)
+        _compile_file(label, src_path, out_bin, expect_fail)
+    finally:
+        _cleanup_file(src_path)
+
+
 def main() raises:
-    var entries = listdir("docs")
     var md_files = List[String]()
+    md_files.append(String("README.md"))
+    var entries = listdir("docs")
     for entry in entries:
         if entry.endswith(".md"):
             md_files.append(String("docs/", entry))
 
-    assert_true(len(md_files) >= 6, "expected at least 6 docs/*.md files")
+    assert_true(
+        len(md_files) >= 9,
+        String(
+            t"expected README.md + at least 8 docs/*.md files, got"
+            t" {len(md_files)}"
+        ),
+    )
 
     var compiled_ok = 0
     var compile_fail_ok = 0
@@ -143,19 +157,41 @@ def main() raises:
             String(t"unclosed ```mojo fence in {doc_path}"),
         )
 
+    var example_files = List[String]()
+    var ex_entries = listdir("examples")
+    for entry in ex_entries:
+        if entry.endswith(".mojo"):
+            example_files.append(String("examples/", entry))
+
+    var examples_ok = 0
+    var ex_idx = 0
+    for ex_path in example_files:
+        ex_idx += 1
+        var out_bin = String(t"/tmp/perno_tls_example_{ex_idx}_bin")
+        _compile_file(ex_path, ex_path, out_bin, False)
+        examples_ok += 1
+
     assert_true(
-        compiled_ok >= 10,
-        String(t"expected >= 10 compiled doc blocks, got {compiled_ok}"),
+        compiled_ok >= 12,
+        String(t"expected >= 12 compiled doc blocks, got {compiled_ok}"),
     )
     assert_true(
         compile_fail_ok >= 4,
         String(t"expected >= 4 compile-fail doc blocks, got {compile_fail_ok}"),
     )
+    assert_true(
+        examples_ok >= 6,
+        String(t"expected >= 6 compiled examples, got {examples_ok}"),
+    )
     print(
-        "test_docs OK: compiled=",
+        "test_docs OK: md=",
+        len(md_files),
+        "compiled=",
         compiled_ok,
         "compile_fail=",
         compile_fail_ok,
         "fragments=",
         fragments,
+        "examples=",
+        examples_ok,
     )

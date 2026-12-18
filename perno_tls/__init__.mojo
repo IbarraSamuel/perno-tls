@@ -12,7 +12,7 @@
   `SessionCache`, `SniTableSnapshot`, `TicketKeyRing`, `TlsClockHook`).
 - **Tier 3 (`perno_tls.experimental`)**: Evolving previews
   (`probe_openssl_version_info`, `TlsRuntimeStats`).
-- **Internal (`perno_tls._compat`)**: Isolated Mojo nightly compatibility shims.
+- **Internal (`perno_tls._compat`)**: Isolated Mojo 1.3.0 compatibility shims.
 """
 
 from perno.spi import SplittableStream

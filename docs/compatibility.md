@@ -2,6 +2,8 @@
 
 This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility matrix, Mojo `1.3.0` `.mojoc` packaging rules, TLS 1.2/1.3 security defaults, three-tier API stability contract, v0.1 vs. v0.2 scope boundaries, and downstream consumption workflows.
 
+> **Related Guides:** [README](../README.md) · [Getting Started](getting-started.md) · [Security & Trust Store](security-and-trust.md) · [Architecture & I/O](architecture-and-io.md) · [Benchmarks](benchmarks.md) · [DESIGN.md](../DESIGN.md)
+
 `perno-tls` is a **performance-first, Sans-I/O + Layer-1 `FiberIo` TLS 1.2/1.3 package** built on OpenSSL 3.x and [`perno`](https://github.com/IbarraSamuel/perno) (`0.2.0`, `d839428eb5e2684244b9b1ed4fa287af25576ca0`), designed as the TLS bridge between `perno` and `perno-http`.
 
 ---
@@ -18,16 +20,16 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 
 ### Mojo Toolchain ABI & `.mojoc` Exact-Pin Policy
 
-- **Pinned Mojo version**: `mojo ==1.3.0` (`421b1046`, exact pin; tracked centrally via `TESTED_MOJO_MIN_VERSION` and `TESTED_MOJO_SNAPSHOT` in [`perno_tls/_compat/__init__.mojo`](perno_tls/_compat/__init__.mojo)).
+- **Pinned Mojo version**: `mojo ==1.3.0` (`421b1046`, exact pin; tracked centrally via `TESTED_MOJO_MIN_VERSION` and `TESTED_MOJO_SNAPSHOT` in [`perno_tls/_compat/__init__.mojo`](../perno_tls/_compat/__init__.mojo)).
 - **Pinned `perno` runtime**: `https://github.com/IbarraSamuel/perno` (`0.2.0`) at commit `d839428eb5e2684244b9b1ed4fa287af25576ca0`.
 - **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive preserves non-elaborated IR and **requires an exact `mojo-compiler` version match** between build and consumption.
   - Downstream Pixi projects consuming `perno-tls` via `pixi-build-mojo` automatically build `perno_tls.mojoc` and `perno.mojoc` against the exact `mojo-compiler` resolved in their environment.
-  - [`conda.recipe/recipe.yaml`](conda.recipe/recipe.yaml) pins `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
+  - [`conda.recipe/recipe.yaml`](../conda.recipe/recipe.yaml) pins `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
 - **Compiler/stdlib compatibility isolation (`perno_tls._compat`)**: Compiler-version-sensitive Mojo stdlib bindings and toolchain metadata (`downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`) live exclusively in `perno_tls._compat`.
 
 ### OpenSSL 3.x Dynamic Loading & Runtime Dependencies
 
-- **Runtime Conda dependencies**: Both [`pixi.toml`](pixi.toml) (`[package.run-dependencies]`) and [`conda.recipe/recipe.yaml`](conda.recipe/recipe.yaml) (`requirements.run`) declare:
+- **Runtime Conda dependencies**: Both [`pixi.toml`](../pixi.toml) (`[package.run-dependencies]`) and [`conda.recipe/recipe.yaml`](../conda.recipe/recipe.yaml) (`requirements.run`) declare:
   - `openssl >=3.0,<4`
   - `ca-certificates`
   - `perno >=0.2.0,<0.3`
@@ -84,7 +86,7 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 | Post-handshake `into_split(io)` (`perno.spi.SplittableStream`, `TlsReadHalf`, `TlsWriteHalf`, `reunite()`) | **v0.1+** | Shard-slab `_TlsSplitCore` (`alloc_spy == 0`), zero-FD-leak errors, conditional `Deinitable`, `LocalMutex` flush ordering |
 | ALPN (`selected_alpn()`), SNI (`SniEntry` / `from_resolver` / `strict_sni`) + shared `TlsAcceptor.copy()` live `.reload()`, mTLS (RFC 4514 DN + `peer_cert_chain_der`), OCSP stapling, `TicketKey.generate()`, DER-serialized LRU+TTL client cache, keylog | **v0.1+** | Strictly synchronous, non-throwing OpenSSL C callbacks; TSan-safe `SessionCacheMode.SHARED` + monotonic clock refresh |
 | `perno-http` bridge (`TlsAcceptor`, `TlsConnector.connect_addr`, `TlsListener`, `TlsIncoming`, `MaybeTlsStream[S]`, `probe_idle_healthy(io)`, `abort_sync()`) | **v0.1+** | `Send + Copyable` acceptor/connector; zero-vtable `Plain \| Tls` with true plaintext `writev`; zero internal `perno.*` imports or private field access |
-| `perno.spi.{constant_time_eq, secure_zero}` in `TicketKey` + wait-free `TlsAcceptor.{reload_count, ticket_rotation_count}` | **v0.2** | Strictly TLS-only (0 `libcrypto` exports), 0 hot-path instructions, `+0` Tier-1 symbols (`43/45`), 0 breaking changes (see [`CHANGELOG.md`](CHANGELOG.md)) |
+| `perno.spi.{constant_time_eq, secure_zero}` in `TicketKey` + wait-free `TlsAcceptor.{reload_count, ticket_rotation_count}` | **v0.2** | Strictly TLS-only (0 `libcrypto` exports), 0 hot-path instructions, `+0` Tier-1 symbols (`43/45`), 0 breaking changes (see [`CHANGELOG.md`](../CHANGELOG.md)) |
 | Layer-0 P2300 `TlsSenders` | **Post-v0.2** | Deferred; Sans-I/O `TlsSession` + Layer-1 `TlsStream` cover v0.1–v0.2 |
 | Linux kTLS kernel offload (`perno_tls.experimental`) | **Post-v0.2** | Deferred; BIO pair zero-copy rings cover v0.1–v0.2 |
 | TLS 1.3 0-RTT early data | **Post-v0.2** | Deferred |
@@ -96,7 +98,7 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 
 ### A. Pixi GitHub Repository Dependency via `pixi-build-mojo` *(Recommended)*
 
-[`pixi.toml`](pixi.toml) configures `[workspace] preview = ["pixi-build"]` and `pixi-build-mojo >=0.2.10,<1` with `openssl >=3.0,<4`, `ca-certificates`, and pinned `perno` in `[package.run-dependencies]`:
+[`pixi.toml`](../pixi.toml) configures `[workspace] preview = ["pixi-build"]` and `pixi-build-mojo >=0.2.10,<1` with `openssl >=3.0,<4`, `ca-certificates`, and pinned `perno` in `[package.run-dependencies]`:
 
 ```toml
 [workspace]
@@ -108,7 +110,7 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "<commit-sha>" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
 # Or for a local checkout:
 # perno-tls = { path = "/path/to/perno-tls" }
 ```

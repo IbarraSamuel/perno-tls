@@ -2,7 +2,7 @@
 
 `perno-tls` enforces conservative, production-grade TLS defaults out of the box while keeping certificate parsing and trust-store resolution 100% in-memory and hermetic when needed for deterministic simulation testing (DST).
 
-> **Related Guides:** [Getting Started](getting-started.md) · [Server Features & Reload](server-features-and-reload.md) · [Testing, DST & Sanitizers](testing-dst-and-sanitizers.md) · [Compatibility](../COMPATIBILITY.md)
+> **Related Guides:** [Getting Started](getting-started.md) · [Server Features & Reload](server-features-and-reload.md) · [Testing, DST & Sanitizers](testing-dst-and-sanitizers.md) · [Compatibility](compatibility.md)
 
 ---
 

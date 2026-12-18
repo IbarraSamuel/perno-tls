@@ -8,11 +8,12 @@ preview = ["pixi-build"]
 [package]
 name = "perno-tls"
 version = "0.2.0"
-description = "Performance-first TLS 1.2/1.3 package for Mojo built on OpenSSL 3.x and Perno."
+description = "Zero-allocation OpenSSL 3.x TLS 1.2 & 1.3 transport for Mojo — mTLS, ALPN, SNI hot reload & deterministic simulation."
 license = "Apache-2.0"
 license-file = "LICENSE"
 homepage = "https://github.com/IbarraSamuel/perno-tls"
 repository = "https://github.com/IbarraSamuel/perno-tls"
+documentation = "https://github.com/IbarraSamuel/perno-tls/tree/main/docs"
 readme = "README.md"
 
 [package.build]
