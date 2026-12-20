@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a bug, crash, TLS interop issue, or memory/FD leak in Perno-TLS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For security vulnerabilities, please follow [SECURITY.md](https://github.com/IbarraSamuel/perno-tls/blob/main/SECURITY.md) instead of opening a public issue.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducer
+      description: Standalone Mojo snippet or `SimProactor` DST reproducer (no external dependencies if possible).
+      render: mojo
+    validations:
+      required: true
+
+  - type: textarea
+    id: error
+    attributes:
+      label: Error Output / Diagnostics
+      description: Compiler error, `TlsError` / `TlsErrorContext`, or sanitizer (`test-asan` / `test-tsan`) output.
+      render: shell
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Output of `pixi run mojo --version`, `pixi run openssl version`, OS/arch, and `perno-tls` version/tag.
+      placeholder: "Mojo 1.3.0, OpenSSL 3.6.5, macOS arm64 / Ubuntu 24.04 x86_64, perno-tls v1.3.0"
+    validations:
+      required: true

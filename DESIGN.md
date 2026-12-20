@@ -2,7 +2,7 @@
 
 > **Repository**: `https://github.com/IbarraSamuel/perno-tls`  
 > **Mojo Baseline**: `Mojo 1.3.0 (421b1046)` (`==1.3.0`)  
-> **Pinned Runtime**: [`perno`](https://github.com/IbarraSamuel/perno) (`0.2.0`, `d839428eb5e2684244b9b1ed4fa287af25576ca0`, Apache-2.0)  
+> **Pinned Runtime**: [`perno`](https://github.com/IbarraSamuel/perno) (`0.2.0`, `tag = "v1.3.0"` / `14a2689`, Apache-2.0)  
 > **TLS Backend**: OpenSSL 3.x (`openssl >=3.0,<4` + `ca-certificates`)  
 > **Stability & Packaging Contract**: Three-tier API (`perno_tls`, `perno_tls.spi`, `perno_tls.experimental`, internal `perno_tls._compat`) — see [`docs/compatibility.md`](docs/compatibility.md)
 

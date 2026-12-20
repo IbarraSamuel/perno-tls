@@ -4,7 +4,7 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 
 > **Related Guides:** [README](../README.md) · [Getting Started](getting-started.md) · [Security & Trust Store](security-and-trust.md) · [Architecture & I/O](architecture-and-io.md) · [Benchmarks](benchmarks.md) · [DESIGN.md](../DESIGN.md)
 
-`perno-tls` is a **performance-first, Sans-I/O + Layer-1 `FiberIo` TLS 1.2/1.3 package** built on OpenSSL 3.x and [`perno`](https://github.com/IbarraSamuel/perno) (`0.2.0`, `d839428eb5e2684244b9b1ed4fa287af25576ca0`), designed as the TLS bridge between `perno` and `perno-http`.
+`perno-tls` is a **performance-first, Sans-I/O + Layer-1 `FiberIo` TLS 1.2/1.3 package** built on OpenSSL 3.x and [`perno`](https://github.com/IbarraSamuel/perno) (`0.2.0`, `tag = "v1.3.0"` / `14a2689`), designed as the TLS bridge between `perno` and `perno-http`.
 
 ---
 
@@ -21,7 +21,7 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 ### Mojo Toolchain ABI & `.mojoc` Exact-Pin Policy
 
 - **Pinned Mojo version**: `mojo ==1.3.0` (`421b1046`, exact pin; tracked centrally via `TESTED_MOJO_MIN_VERSION` and `TESTED_MOJO_SNAPSHOT` in [`perno_tls/_compat/__init__.mojo`](../perno_tls/_compat/__init__.mojo)).
-- **Pinned `perno` runtime**: `https://github.com/IbarraSamuel/perno` (`0.2.0`) at commit `d839428eb5e2684244b9b1ed4fa287af25576ca0`.
+- **Pinned `perno` runtime**: `https://github.com/IbarraSamuel/perno` (`0.2.0`) at `tag = "v1.3.0"` (`14a2689`).
 - **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive preserves non-elaborated IR and **requires an exact `mojo-compiler` version match** between build and consumption.
   - Downstream Pixi projects consuming `perno-tls` via `pixi-build-mojo` automatically build `perno_tls.mojoc` and `perno.mojoc` against the exact `mojo-compiler` resolved in their environment.
   - [`conda.recipe/recipe.yaml`](../conda.recipe/recipe.yaml) pins `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
@@ -137,11 +137,11 @@ When using `uv` with the standard PyPI `mojo==1.3.0` wheel (`uv pip install "moj
 
 ### C. Two-Step Local Conda Package Build (`rattler-build`)
 
-Because `perno` is pinned directly from GitHub (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), build `perno` into `./dist-conda` first, then build `perno-tls` against `./dist-conda`:
+Because `perno` is pinned directly from GitHub (`tag = "v1.3.0"` / `14a2689`), build `perno` into `./dist-conda` first, then build `perno-tls` against `./dist-conda`:
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout d839428eb5e2684244b9b1ed4fa287af25576ca0
+git -C /tmp/_perno checkout v1.3.0
 
 pixi exec rattler-build build \
   --recipe /tmp/_perno/conda.recipe/recipe.yaml \

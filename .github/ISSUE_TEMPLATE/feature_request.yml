@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new TLS capability, API improvement, or documentation enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What problem are you trying to solve (e.g., server/client TLS workflow, HTTP/2 integration, DST)?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or Behavior
+      description: Describe the desired API (Tier-1 `perno_tls`, Tier-2 `perno_tls.spi`, or Tier-3 `perno_tls.experimental`) and any performance/safety trade-offs.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
