@@ -20,11 +20,19 @@ from perno import (
     IoError,
     RuntimeConfig,
     SockAddr,
+    StopToken,
     TcpListener,
     TcpStream,
 )
 from perno.bytes import Bytes
-from perno.spi import AsyncRead, AsyncWrite, Io, Proactor, Runtime, read_exact
+from perno.spi import (
+    AsyncRead,
+    AsyncWrite,
+    Io,
+    Proactor,
+    Runtime,
+    read_exact,
+)
 from perno_tls import (
     CertKeyPair,
     RootCertStore,
@@ -884,6 +892,318 @@ def test_multithread_tsan_multi_server_shards_tickets() raises:
     _ = connector^
     _ = pair_a^
     _ = pair_b^
+    _ = backend^
+
+
+struct _ShardedTsanClientArgs:
+    var connector: TlsConnector
+    var port: UInt16
+    var iters: Int
+    var ok_count: Atomic[UInt64]
+    var resumed_count: Atomic[UInt64]
+
+    def __init__(
+        out self, var connector: TlsConnector, port: UInt16, iters: Int
+    ):
+        self.connector = connector^
+        self.port = port
+        self.iters = iters
+        self.ok_count = Atomic[UInt64](UInt64(0))
+        self.resumed_count = Atomic[UInt64](UInt64(0))
+
+
+struct _ShardedTsanClientApp(LiveRuntimeApp):
+    comptime Result = Bool
+    var ctx: MutPointer[_ShardedTsanClientArgs, MutUntrackedOrigin]
+
+    def __init__(
+        out self, ctx: MutPointer[_ShardedTsanClientArgs, MutUntrackedOrigin]
+    ):
+        self.ctx = ctx
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var ctx = self.ctx
+
+        def _entry(mut io: FiberIo[P]) raises {var ctx} -> Bool:
+            var addr = SockAddr.loopback(ctx[].port)
+            for _ in range(ctx[].iters):
+                var st = ctx[].connector.connect_addr(io, addr, "localhost")
+                with st^.closing(io) as s:
+                    if s.is_resumed():
+                        _ = ctx[].resumed_count.fetch_add[ordering=.relaxed](
+                            UInt64(1)
+                        )
+                    s.write_all(io, Bytes.from_static("shrd").as_span())
+                    var rbuf = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(s[], io, Span(rbuf)[0:4])
+                    if String(unsafe_from_utf8=Span(rbuf)[0:4]) == "shrd":
+                        _ = ctx[].ok_count.fetch_add[ordering=.relaxed](
+                            UInt64(1)
+                        )
+            return True
+
+        return rt.run_fiber(_entry)
+
+
+def _sharded_tsan_client_worker(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var ctx = arg.unsafe_bitcast[_ShardedTsanClientArgs]()
+    try:
+        var app = _ShardedTsanClientApp(ctx)
+        _ = run_live_runtime(app, RuntimeConfig(num_p_shards=1))
+    except:
+        pass
+    return arg
+
+
+struct _ShardedRuntimeDriver[P: Proactor]:
+    var rt_ptr: MutPointer[Runtime[Self.P], MutUntrackedOrigin]
+    var ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin]
+    var acceptor: TlsAcceptor
+    var connector: TlsConnector
+    var pair_a: CertKeyPair
+    var pair_b: CertKeyPair
+    var total_ok: Atomic[UInt64]
+    var total_resumed: Atomic[UInt64]
+    var total_ops: Atomic[UInt64]
+
+    def __init__(
+        out self,
+        rt_ptr: MutPointer[Runtime[Self.P], MutUntrackedOrigin],
+        ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin],
+        var acceptor: TlsAcceptor,
+        var connector: TlsConnector,
+        var pair_a: CertKeyPair,
+        var pair_b: CertKeyPair,
+    ):
+        self.rt_ptr = rt_ptr
+        self.ready_ptr = ready_ptr
+        self.addr_ptr = addr_ptr
+        self.acceptor = acceptor^
+        self.connector = connector^
+        self.pair_a = pair_a^
+        self.pair_b = pair_b^
+        self.total_ok = Atomic[UInt64](UInt64(0))
+        self.total_resumed = Atomic[UInt64](UInt64(0))
+        self.total_ops = Atomic[UInt64](UInt64(0))
+
+
+def _sharded_driver_worker[
+    P: Proactor
+](
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[
+    MutUntrackedOrigin
+]:
+    var d = arg.unsafe_bitcast[_ShardedRuntimeDriver[P]]()
+    for _ in range(400):
+        if d[].ready_ptr[].load[ordering=.acquire]() != UInt8(0):
+            break
+        sleep(0.005)
+    var port = d[].addr_ptr[].port()
+    if port > 0:
+        try:
+            var rel_args = _TsanReloadArgs(
+                d[].acceptor.copy(), d[].pair_a.copy(), d[].pair_b.copy()
+            )
+            var rel_thr = Thread.spawn(
+                _tsan_reload_worker,
+                Pointer(to=rel_args)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+
+            var c1 = _ShardedTsanClientArgs(d[].connector.copy(), port, 12)
+            var c2 = _ShardedTsanClientArgs(d[].connector.copy(), port, 12)
+            var c3 = _ShardedTsanClientArgs(d[].connector.copy(), port, 12)
+            var t1 = Thread.spawn(
+                _sharded_tsan_client_worker,
+                Pointer(to=c1)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+            var t2 = Thread.spawn(
+                _sharded_tsan_client_worker,
+                Pointer(to=c2)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+            var t3 = Thread.spawn(
+                _sharded_tsan_client_worker,
+                Pointer(to=c3)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+            _ = t1.join()
+            _ = t2.join()
+            _ = t3.join()
+
+            rel_args.stop_flag.store[ordering=.release](UInt8(1))
+            _ = rel_thr.join()
+
+            d[].total_ok.store[ordering=.release](
+                c1.ok_count.load[ordering=.acquire]()
+                + c2.ok_count.load[ordering=.acquire]()
+                + c3.ok_count.load[ordering=.acquire]()
+            )
+            d[].total_resumed.store[ordering=.release](
+                c1.resumed_count.load[ordering=.acquire]()
+                + c2.resumed_count.load[ordering=.acquire]()
+                + c3.resumed_count.load[ordering=.acquire]()
+            )
+            d[].total_ops.store[ordering=.release](
+                rel_args.reloads.load[ordering=.acquire]()
+            )
+            d[].connector.clear_cache()
+        except:
+            pass
+
+    d[].rt_ptr[].request_stop()
+    return arg
+
+
+struct _ShardedRuntimeTsanApp(LiveRuntimeApp):
+    comptime Result = Bool
+    var acceptor: TlsAcceptor
+    var connector: TlsConnector
+    var pair_a: CertKeyPair
+    var pair_b: CertKeyPair
+
+    def __init__(
+        out self,
+        var acceptor: TlsAcceptor,
+        var connector: TlsConnector,
+        var pair_a: CertKeyPair,
+        var pair_b: CertKeyPair,
+    ):
+        self.acceptor = acceptor^
+        self.connector = connector^
+        self.pair_a = pair_a^
+        self.pair_b = pair_b^
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        var bound_addr = SockAddr()
+        var ready = Atomic[UInt8](UInt8(0))
+        var accepted = Atomic[UInt64](UInt64(0))
+        var acc_ptr = Pointer(to=self.acceptor).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var cnt_ptr = Pointer(to=accepted).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        var drv = _ShardedRuntimeDriver[P](
+            Pointer(to=rt).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
+            self.acceptor.copy(),
+            self.connector.copy(),
+            self.pair_a.copy(),
+            self.pair_b.copy(),
+        )
+        var dthr = Thread.spawn(
+            _sharded_driver_worker[P],
+            Pointer(to=drv)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        def _handle(
+            mut io: FiberIo[P],
+            var tcp: TcpStream,
+            peer: SockAddr,
+            shard_idx: Int,
+            tok: StopToken,
+        ) raises {var acc_ptr, var cnt_ptr}:
+            _ = peer
+            _ = shard_idx
+            var s = acc_ptr[].accept(
+                io, tcp^, timeout=Optional(Duration.secs(2)), stop_token=tok
+            )
+            with s^.closing(io) as g:
+                var buf = Array[UInt8, 8](fill=UInt8(0))
+                var n = g.read(io, Span(buf))
+                if n > 0:
+                    g.write_all(io, Span(buf)[0:n])
+                _ = cnt_ptr[].fetch_add[ordering=.relaxed](UInt64(1))
+
+        rt.serve_all_shards(
+            SockAddr.loopback(0),
+            _handle,
+            usable_stack_bytes=262144,
+            on_bound=Optional(
+                Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+            ready_flag=Optional(
+                Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+        )
+        assert_equal(dthr.join(), Int32(0))
+        assert_equal(ready.load[ordering=.acquire](), UInt8(1))
+        assert_true(bound_addr.port() > 0)
+        assert_equal(drv.total_ok.load[ordering=.acquire](), UInt64(36))
+        assert_true(accepted.load[ordering=.acquire]() >= UInt64(36))
+        assert_true(drv.total_resumed.load[ordering=.acquire]() >= UInt64(1))
+        var ops = drv.total_ops.load[ordering=.acquire]()
+        assert_true(ops >= UInt64(1))
+        assert_equal(
+            self.acceptor.reload_count()
+            + self.acceptor.ticket_rotation_count(),
+            ops,
+        )
+        return True
+
+
+def test_multithread_tsan_sharded_runtime_tickets() raises:
+    """P1-23a TSan regression: single `Runtime(num_p_shards=2)` + `serve_all_shards`
+    sharing one `TlsAcceptor(enable_tickets=True)` with concurrent ticket resumption,
+    `reload()`, and `rotate_ticket_keys_random()`.
+    """
+    var backend = OpenSsl3Backend()
+    var pair_a = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var pair_b = CertKeyPair.from_pem_bytes(
+        ALT_CERT_PEM.as_bytes(),
+        ALT_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var roots = RootCertStore.empty(Optional(backend.copy()))
+    _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+
+    var acceptor = TlsAcceptor(
+        TlsServerConfig(
+            pair_a.copy(),
+            enable_tickets=True,
+            tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+        ),
+        backend=Optional(backend.copy()),
+    )
+    var connector = TlsConnector(
+        TlsClientConfig(
+            root_store=Optional(roots^),
+            session_cache=SessionCacheConfig(
+                max_entries=32,
+                ttl=Duration.secs(60),
+                mode=SessionCacheMode.SHARED,
+            ),
+            tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+        ),
+        backend=Optional(backend.copy()),
+    )
+
+    var app = _ShardedRuntimeTsanApp(acceptor^, connector^, pair_a^, pair_b^)
+    assert_true(
+        run_live_runtime(
+            app, RuntimeConfig(num_p_shards=2, enable_heartbeat=False)
+        )
+    )
+    _ = app^
     _ = backend^
 
 

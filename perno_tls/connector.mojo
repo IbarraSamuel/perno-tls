@@ -15,7 +15,7 @@ from perno.spi import AsyncRead, AsyncWrite, Io, Send, Sync
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.config import SessionCacheMode, TlsClientConfig
 from perno_tls.context import ClientSslCtxOwner
-from perno_tls.error import TlsError
+from perno_tls.error import TlsError, TlsErrorContext
 from perno_tls.session import (
     ClientSslCtxGuard,
     TlsSession,
@@ -171,7 +171,8 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
             sc.clear()
 
     def connect[
-        S: AsyncRead & AsyncWrite & Movable, I: Io
+        S: AsyncRead & AsyncWrite & Movable,
+        I: Io,
     ](
         self,
         mut io: I,
@@ -180,11 +181,17 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
         port: UInt16 = 443,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
+        err_ctx: Optional[
+            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+        ] = None,
     ) raises TlsError -> TlsStream[S]:
         """Performs the client-side TLS handshake over `stream`.
 
         Closes/aborts `stream` before raising on any handshake failure, timeout,
-        or `stop_token` cancellation so zero file descriptors leak.
+        or `stop_token` cancellation so zero file descriptors leak. When
+        `err_ctx` is provided, populates structured OpenSSL / X.509 diagnostics
+        on the error path before aborting the session (zero allocation on the
+        happy path).
         """
         ref box = self._box.as_imm()[]
         ref cfg = box.config
@@ -217,6 +224,8 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
                 now_ns=now_ns,
             )
         except err:
+            if case .some(ctx_ptr) = err_ctx:
+                ctx_ptr[] = self.backend().error_context(err, "tls_connect")
             _abort_underlying_stream(stream^, io)
             raise err
 
@@ -225,11 +234,44 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
             tls.handshake_with(io, timeout, stop_token)
             return tls^
         except err:
+            if case .some(ctx_ptr) = err_ctx:
+                var captured = tls.last_error_context("tls_handshake")
+                if captured.err == TlsError.OK:
+                    captured = self.backend().error_context(
+                        err, "tls_handshake"
+                    )
+                ctx_ptr[] = captured^
             tls^.abort(io)
             raise err
 
+    def connect[
+        S: AsyncRead & AsyncWrite & Movable,
+        I: Io,
+    ](
+        self,
+        mut io: I,
+        var stream: S,
+        server_name: StringSpan,
+        port: UInt16 = 443,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+        *,
+        err_ctx: MutPointer[TlsErrorContext, _],
+    ) raises TlsError -> TlsStream[S]:
+        """Ergonomic overload accepting a tracked `Pointer(to=ctx)` for `err_ctx`.
+        """
+        return self.connect(
+            io,
+            stream^,
+            server_name,
+            port,
+            timeout,
+            stop_token,
+            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+        )
+
     def connect_addr[
-        I: Io
+        I: Io,
     ](
         self,
         mut io: I,
@@ -237,14 +279,23 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
         server_name: StringSpan,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
+        err_ctx: Optional[
+            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+        ] = None,
     ) raises TlsError -> TlsStream[TcpStream]:
         """Connects a `TcpStream` to `addr` and completes the client TLS handshake.
 
         Shares a single overall `timeout` deadline and cooperative `stop_token`
-        across both TCP connect and the TLS handshake.
+        across both TCP connect and the TLS handshake. When `err_ctx` is
+        provided, captures cold-path error diagnostics before raising.
         """
         if stop_token.stop_requested():
-            raise TlsError.from_io_error(IoError.STOPPED)
+            var stop_err = TlsError.from_io_error(IoError.STOPPED)
+            if case .some(ctx_ptr) = err_ctx:
+                ctx_ptr[] = self.backend().error_context(
+                    stop_err, "tls_connect_addr"
+                )
+            raise stop_err
         var deadline_ns: Optional[UInt64] = None
         if case .some(dur) = timeout:
             var now = io.io_now_ns()
@@ -256,7 +307,12 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
         try:
             tcp = TcpStream.connect_with(io, addr, timeout, stop_token)
         except err:
-            raise TlsError.from_io_error(err)
+            var mapped = TlsError.from_io_error(err)
+            if case .some(ctx_ptr) = err_ctx:
+                ctx_ptr[] = self.backend().error_context(
+                    mapped, "tls_connect_addr"
+                )
+            raise mapped
         var rem_timeout: Optional[Duration] = None
         if case .some(dl) = deadline_ns:
             var now = io.io_now_ns()
@@ -265,8 +321,36 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
                     tcp^.close(io)
                 except:
                     pass
-                raise TlsError.from_io_error(IoError.TIMED_OUT)
+                var to_err = TlsError.from_io_error(IoError.TIMED_OUT)
+                if case .some(ctx_ptr) = err_ctx:
+                    ctx_ptr[] = self.backend().error_context(
+                        to_err, "tls_connect_addr"
+                    )
+                raise to_err
             rem_timeout = Optional(Duration.from_ns(dl - now))
         return self.connect(
-            io, tcp^, server_name, addr.port(), rem_timeout, stop_token
+            io, tcp^, server_name, addr.port(), rem_timeout, stop_token, err_ctx
+        )
+
+    def connect_addr[
+        I: Io,
+    ](
+        self,
+        mut io: I,
+        addr: SockAddr,
+        server_name: StringSpan,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+        *,
+        err_ctx: MutPointer[TlsErrorContext, _],
+    ) raises TlsError -> TlsStream[TcpStream]:
+        """Ergonomic overload accepting a tracked `Pointer(to=ctx)` for `err_ctx`.
+        """
+        return self.connect_addr(
+            io,
+            addr,
+            server_name,
+            timeout,
+            stop_token,
+            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
         )

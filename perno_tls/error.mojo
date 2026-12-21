@@ -310,7 +310,7 @@ struct TlsLastError(Defaultable, Equatable, TrivialRegisterPassable):
         )
 
 
-struct TlsErrorContext(Copyable, Movable, Writable):
+struct TlsErrorContext(Copyable, Defaultable, Movable, Writable):
     """Cold-path structured TLS diagnostic context.
 
     Marked `@inline(.never)` on construction and formatting so hot-path I/O
@@ -324,6 +324,15 @@ struct TlsErrorContext(Copyable, Movable, Writable):
     var verify_code: Int32
     var ossl_reason: String
     var detail: String
+
+    @inline(.always)
+    def __init__(out self):
+        self.err = TlsError.OK
+        self.op = ""
+        self.ossl_err = 0
+        self.verify_code = 0
+        self.ossl_reason = String()
+        self.detail = String()
 
     @inline(.never)
     def __init__(
@@ -345,6 +354,11 @@ struct TlsErrorContext(Copyable, Movable, Writable):
     @inline(.always)
     def is_transient(self) -> Bool:
         return self.err.is_transient()
+
+    @inline(.always)
+    def last_error(self) -> TlsLastError:
+        """Extracts the compact 16-byte `TlsLastError` snapshot."""
+        return TlsLastError(self.err, self.verify_code, self.ossl_err)
 
     @inline(.never)
     def write_to(self, mut writer: Some[Writer]):

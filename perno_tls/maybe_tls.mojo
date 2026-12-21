@@ -5,7 +5,14 @@ from std.ffi import c_int, external_call
 from std.memory import MaybeUninit, MutPointer, Pointer
 from std.sys import CompilationTarget
 
-from perno import Duration, IoError, SockAddr, StopToken, TcpStream
+from perno import (
+    Duration,
+    IoError,
+    SockAddr,
+    StopToken,
+    TcpStream,
+    UnixStream,
+)
 from perno.bytes import BufChain
 from perno.spi import (
     AsyncClose,
@@ -399,6 +406,12 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
             return (
                 self._plain.unsafe_ptr()
                 .unsafe_bitcast[TcpStream]()[]
+                .write_chain_with(io, chain, eff_timeout, stop_token)
+            )
+        elif Self.S == UnixStream:
+            return (
+                self._plain.unsafe_ptr()
+                .unsafe_bitcast[UnixStream]()[]
                 .write_chain_with(io, chain, eff_timeout, stop_token)
             )
         comptime if conforms_to(Self.S, AsyncWriteVectored):

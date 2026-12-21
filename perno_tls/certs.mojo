@@ -430,6 +430,7 @@ struct SniEntry(Copyable, Deinitable, Movable, Send):
     var cert: CertKeyPair
     var alpn_protocols: Optional[List[String]]
     var ocsp_response: Optional[OcspResponse]
+    var alpn_required: Optional[Bool]
 
     def __init__(
         out self,
@@ -437,11 +438,13 @@ struct SniEntry(Copyable, Deinitable, Movable, Send):
         var cert: CertKeyPair,
         var alpn_protocols: Optional[List[String]] = None,
         var ocsp_response: Optional[OcspResponse] = None,
+        alpn_required: Optional[Bool] = None,
     ):
         self.server_name = normalize_sni_name(server_name)
         self.cert = cert^
         self.alpn_protocols = alpn_protocols^
         self.ocsp_response = ocsp_response^
+        self.alpn_required = alpn_required
 
     def __init__(out self, *, copy: Self):
         self.server_name = copy.server_name
@@ -454,6 +457,7 @@ struct SniEntry(Copyable, Deinitable, Movable, Send):
         else:
             self.alpn_protocols = None
         self.ocsp_response = copy.ocsp_response.copy()
+        self.alpn_required = copy.alpn_required
 
 
 def normalize_sni_name(name: StringSpan) -> String:

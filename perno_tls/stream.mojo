@@ -15,7 +15,15 @@ from std.memory import (
 )
 from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 
-from perno import Duration, IoError, SockAddr, StopToken, TcpStream
+from perno import (
+    AsyncPipe,
+    Duration,
+    IoError,
+    SockAddr,
+    StopToken,
+    TcpStream,
+    UnixStream,
+)
 from perno.bytes import BufChain
 from perno.spi import (
     AsyncClose,
@@ -125,6 +133,38 @@ def _remaining_ns[
     return Optional(dl - now)
 
 
+trait AsyncReadWith:
+    """Optional capability trait for non-TCP transports honoring deadlines and `StopToken` on reads.
+    """
+
+    def read_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        ...
+
+
+trait AsyncWriteWith:
+    """Optional capability trait for non-TCP transports honoring deadlines and `StopToken` on writes.
+    """
+
+    def write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        ...
+
+
 @inline(.always)
 def _read_with_ctrl[
     S: AsyncRead & Movable, I: Io
@@ -151,6 +191,27 @@ def _read_with_ctrl[
         return (
             Pointer(to=stream)
             .unsafe_bitcast[OwnedReadHalf]()[]
+            .read_with(io, buf, timeout_opt, stop_token)
+        )
+    elif S == UnixStream:
+        return (
+            Pointer(to=stream)
+            .unsafe_bitcast[UnixStream]()[]
+            .read_with(io, buf, timeout_opt, stop_token)
+        )
+    elif S == AsyncPipe:
+        var pipe_ptr = Pointer(to=stream).unsafe_bitcast[AsyncPipe]()
+        if pipe_ptr[].is_closed():
+            raise IoError.BADF
+        if len(buf) == 0:
+            return 0
+        if Bool(timeout_opt) or stop_token.stop_possible():
+            io.io_poll_readable(pipe_ptr[].fd, timeout_opt, stop_token)
+        return pipe_ptr[].read(io, buf)
+    elif conforms_to(S, AsyncReadWith):
+        return (
+            Pointer(to=stream)
+            .unsafe_bitcast[downcast[S, AsyncReadWith]]()[]
             .read_with(io, buf, timeout_opt, stop_token)
         )
     else:
@@ -185,6 +246,27 @@ def _write_with_ctrl[
             .unsafe_bitcast[OwnedWriteHalf]()[]
             .write_with(io, data, timeout_opt, stop_token)
         )
+    elif S == UnixStream:
+        return (
+            Pointer(to=stream)
+            .unsafe_bitcast[UnixStream]()[]
+            .write_with(io, data, timeout_opt, stop_token)
+        )
+    elif S == AsyncPipe:
+        var pipe_ptr = Pointer(to=stream).unsafe_bitcast[AsyncPipe]()
+        if pipe_ptr[].is_closed():
+            raise IoError.BADF
+        if len(data) == 0:
+            return 0
+        if Bool(timeout_opt) or stop_token.stop_possible():
+            io.io_poll_writable(pipe_ptr[].fd, timeout_opt, stop_token)
+        return pipe_ptr[].write(io, data)
+    elif conforms_to(S, AsyncWriteWith):
+        return (
+            Pointer(to=stream)
+            .unsafe_bitcast[downcast[S, AsyncWriteWith]]()[]
+            .write_with(io, data, timeout_opt, stop_token)
+        )
     else:
         return stream.write(io, data)
 
@@ -213,6 +295,8 @@ def _writev2_with_ctrl[
         fd = Pointer(to=stream).unsafe_bitcast[TcpStream]()[].fd
     elif S == OwnedWriteHalf:
         fd = Pointer(to=stream).unsafe_bitcast[OwnedWriteHalf]()[].fd
+    elif S == UnixStream:
+        fd = Pointer(to=stream).unsafe_bitcast[UnixStream]()[].fd
     else:
         return _write_with_ctrl(stream, io, s1, deadline_ns, stop_token)
     var iovs = Array[iovec, 2](fill=iovec())
@@ -1027,6 +1111,77 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
     ) raises IoError -> Int:
         return self.write_chain_with(io, chain, timeout, stop_token)
 
+    @inline(.never)
+    def _write_chain_coalesce_step[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        iov_ptr: MutPointer[iovec, MutUntrackedOrigin],
+        start_idx: Int,
+        cnt: Int,
+        deadline_ns: Optional[UInt64],
+        stop_token: StopToken,
+        mut chain: BufChain,
+        mut total_written: Int,
+        mut any_flushed: Bool,
+    ) raises IoError:
+        """Cold helper holding the 16 KiB coalescing buffer off the fast-path frame.
+        """
+        var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
+            uninitialized=True
+        )
+        var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var stage_len = 0
+        var idx = start_idx
+        while idx < cnt:
+            var seg_len = Int(iov_ptr[unsafe_offset=idx].iov_len)
+            if seg_len <= 0:
+                idx += 1
+                continue
+            guard case .some(base) = iov_ptr[unsafe_offset=idx].iov_base else:
+                idx += 1
+                continue
+            var seg_ptr = (
+                base.unsafe_bitcast[UInt8]()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
+            if seg_len <= space:
+                unsafe_memcpy(
+                    dest=stage_ptr.unsafe_offset(stage_len),
+                    src=seg_ptr,
+                    count=seg_len,
+                )
+                stage_len += seg_len
+                idx += 1
+                if stage_len == Self._WRITE_CHAIN_COALESCE_SIZE:
+                    break
+            else:
+                unsafe_memcpy(
+                    dest=stage_ptr.unsafe_offset(stage_len),
+                    src=seg_ptr,
+                    count=space,
+                )
+                stage_len = Self._WRITE_CHAIN_COALESCE_SIZE
+                break
+        if stage_len > 0:
+            self._write_chain_span(
+                io,
+                Span[UInt8, ImmUntrackedOrigin](
+                    unsafe_ptr=stage_ptr.as_imm(),
+                    length=stage_len,
+                ),
+                deadline_ns,
+                stop_token,
+                chain,
+                total_written,
+                any_flushed,
+            )
+
     def write_chain_with[
         I: Io
     ](
@@ -1037,7 +1192,8 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
         """Coalesces small adjacent `BufChain` segments into a 16 KiB stack buffer
-        before `SSL_write` and flushes `wbio` once (zero heap allocs).
+        (hoisted into an `@inline(.never)` helper so single/large fast paths do not
+        inflate fiber stack frames) before `SSL_write` and flushes `wbio` once.
         """
         if self._closed or self.session.write_shutdown:
             self.session.last_write_err.set(TlsError.CLOSED)
@@ -1062,34 +1218,45 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
         var iov_ptr = Pointer(to=iovs[0]).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
-        var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
-            uninitialized=True
-        )
-        var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
 
         while not chain.is_empty():
             var cnt = chain.fill_iovecs(iov_ptr, 16)
             if cnt == 0:
                 break
 
-            # Zero-copy fast path for a single segment
-            if cnt == 1:
-                var seg_len = Int(iovs[0].iov_len)
+            var first_idx = -1
+            var first_len = 0
+            var first_ptr = ImmPointer[
+                UInt8, ImmUntrackedOrigin
+            ].unsafe_dangling()
+            var has_second = False
+            for idx in range(cnt):
+                var seg_len = Int(iovs[idx].iov_len)
                 if seg_len <= 0:
+                    continue
+                guard case .some(base) = iovs[idx].iov_base else:
+                    continue
+                if first_idx < 0:
+                    first_idx = idx
+                    first_len = seg_len
+                    first_ptr = (
+                        base.unsafe_bitcast[UInt8]()
+                        .as_imm()
+                        .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    )
+                else:
+                    has_second = True
                     break
-                guard case .some(base) = iovs[0].iov_base else:
-                    break
-                var seg_ptr = (
-                    base.unsafe_bitcast[UInt8]()
-                    .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
-                )
+
+            if first_idx < 0:
+                break
+
+            # Zero-copy fast path for single or >=16 KiB leading segments (no 16 KiB frame)
+            if not has_second or first_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
                 self._write_chain_span(
                     io,
                     Span[UInt8, ImmUntrackedOrigin](
-                        unsafe_ptr=seg_ptr, length=seg_len
+                        unsafe_ptr=first_ptr, length=first_len
                     ),
                     deadline_ns,
                     stop_token,
@@ -1099,99 +1266,17 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 )
                 continue
 
-            var stage_len = 0
-            var idx = 0
-            while idx < cnt:
-                var seg_len = Int(iovs[idx].iov_len)
-                if seg_len <= 0:
-                    idx += 1
-                    continue
-                guard case .some(base) = iovs[idx].iov_base else:
-                    idx += 1
-                    continue
-                var seg_ptr = (
-                    base.unsafe_bitcast[UInt8]()
-                    .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
-                )
-
-                if (
-                    stage_len == 0
-                    and seg_len >= Self._WRITE_CHAIN_COALESCE_SIZE
-                ):
-                    # Large segment: encrypt directly with zero copy
-                    self._write_chain_span(
-                        io,
-                        Span[UInt8, ImmUntrackedOrigin](
-                            unsafe_ptr=seg_ptr, length=seg_len
-                        ),
-                        deadline_ns,
-                        stop_token,
-                        chain,
-                        total_written,
-                        any_flushed,
-                    )
-                    break
-
-                if stage_len + seg_len <= Self._WRITE_CHAIN_COALESCE_SIZE:
-                    unsafe_memcpy(
-                        dest=stage_ptr.unsafe_offset(stage_len),
-                        src=seg_ptr,
-                        count=seg_len,
-                    )
-                    stage_len += seg_len
-                    idx += 1
-                    if stage_len == Self._WRITE_CHAIN_COALESCE_SIZE:
-                        self._write_chain_span(
-                            io,
-                            Span[UInt8, ImmUntrackedOrigin](
-                                unsafe_ptr=stage_ptr.as_imm(),
-                                length=stage_len,
-                            ),
-                            deadline_ns,
-                            stop_token,
-                            chain,
-                            total_written,
-                            any_flushed,
-                        )
-                        stage_len = 0
-                        break
-                else:
-                    var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
-                    unsafe_memcpy(
-                        dest=stage_ptr.unsafe_offset(stage_len),
-                        src=seg_ptr,
-                        count=space,
-                    )
-                    stage_len = Self._WRITE_CHAIN_COALESCE_SIZE
-                    self._write_chain_span(
-                        io,
-                        Span[UInt8, ImmUntrackedOrigin](
-                            unsafe_ptr=stage_ptr.as_imm(),
-                            length=stage_len,
-                        ),
-                        deadline_ns,
-                        stop_token,
-                        chain,
-                        total_written,
-                        any_flushed,
-                    )
-                    stage_len = 0
-                    break
-
-            if stage_len > 0:
-                self._write_chain_span(
-                    io,
-                    Span[UInt8, ImmUntrackedOrigin](
-                        unsafe_ptr=stage_ptr.as_imm(),
-                        length=stage_len,
-                    ),
-                    deadline_ns,
-                    stop_token,
-                    chain,
-                    total_written,
-                    any_flushed,
-                )
+            self._write_chain_coalesce_step(
+                io,
+                iov_ptr,
+                first_idx,
+                cnt,
+                deadline_ns,
+                stop_token,
+                chain,
+                total_written,
+                any_flushed,
+            )
 
         if self.session.net_pending() > 0:
             try:
@@ -1207,14 +1292,17 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 raise err
         return total_written
 
-    def write_vectored[
+    @inline(.never)
+    def _write_vectored_coalesced[
         I: Io
-    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
-        """Coalesces up to 16 KiB from `iovs` into a single `SSL_write` record (zero heap allocs).
+    ](
+        mut self,
+        mut io: I,
+        iovs: Span[iovec, _],
+        start_idx: Int,
+    ) raises IoError -> Int:
+        """Cold helper holding the 16 KiB vectored coalescing buffer off the fast-path frame.
         """
-        var n_iovs = len(iovs)
-        if n_iovs == 0:
-            return 0
         var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
             uninitialized=True
         )
@@ -1222,8 +1310,8 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
             MutUntrackedOrigin
         ]()
         var stage_len = 0
-        var first_idx = -1
-        for i in range(n_iovs):
+        var n_iovs = len(iovs)
+        for i in range(start_idx, n_iovs):
             var seg_len = Int(iovs[i].iov_len)
             if seg_len <= 0:
                 continue
@@ -1234,18 +1322,6 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 .as_imm()
                 .unsafe_origin_cast[ImmUntrackedOrigin]()
             )
-            if stage_len == 0 and first_idx < 0:
-                first_idx = i
-                if (
-                    seg_len >= Self._WRITE_CHAIN_COALESCE_SIZE
-                    or i == n_iovs - 1
-                ):
-                    return self.write(
-                        io,
-                        Span[UInt8, ImmUntrackedOrigin](
-                            unsafe_ptr=seg_ptr, length=seg_len
-                        ),
-                    )
             var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
             var to_copy = seg_len if seg_len <= space else space
             unsafe_memcpy(
@@ -1264,6 +1340,56 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 unsafe_ptr=stage_ptr.as_imm(), length=stage_len
             ),
         )
+
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        """Coalesces up to 16 KiB from `iovs` into a single `SSL_write` record (zero heap allocs).
+
+        Single-segment and >=16 KiB leading-segment calls bypass the 16 KiB
+        coalescing stack frame entirely.
+        """
+        var n_iovs = len(iovs)
+        if n_iovs == 0:
+            return 0
+        var first_idx = -1
+        var first_len = 0
+        var first_ptr = ImmPointer[UInt8, ImmUntrackedOrigin].unsafe_dangling()
+        var has_second = False
+        for i in range(n_iovs):
+            var seg_len = Int(iovs[i].iov_len)
+            if seg_len <= 0:
+                continue
+            guard case .some(base) = iovs[i].iov_base else:
+                continue
+            if first_idx < 0:
+                first_idx = i
+                first_len = seg_len
+                first_ptr = (
+                    base.unsafe_bitcast[UInt8]()
+                    .as_imm()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
+                if first_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
+                    return self.write(
+                        io,
+                        Span[UInt8, ImmUntrackedOrigin](
+                            unsafe_ptr=first_ptr, length=first_len
+                        ),
+                    )
+            else:
+                has_second = True
+                break
+        if first_idx < 0:
+            return 0
+        if not has_second:
+            return self.write(
+                io,
+                Span[UInt8, ImmUntrackedOrigin](
+                    unsafe_ptr=first_ptr, length=first_len
+                ),
+            )
+        return self._write_vectored_coalesced(io, iovs, first_idx)
 
     def probe_idle_healthy[
         I: Io
@@ -3161,6 +3287,81 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ) raises IoError -> Int:
         return self.write_chain_with(io, chain, timeout, stop_token)
 
+    @inline(.never)
+    def _write_split_chain_coalesce_step[
+        I: Io
+    ](
+        mut self,
+        cp: MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin],
+        mut io: I,
+        iov_ptr: MutPointer[iovec, MutUntrackedOrigin],
+        start_idx: Int,
+        cnt: Int,
+        deadline_ns: Optional[UInt64],
+        stop_token: StopToken,
+        mut chain: BufChain,
+        mut total_written: Int,
+        mut any_flushed: Bool,
+        mut mtx_guard: Optional[LocalMutexGuard],
+    ) raises IoError:
+        """Cold helper holding the 16 KiB coalescing buffer off the fast-path frame.
+        """
+        var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
+            uninitialized=True
+        )
+        var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var stage_len = 0
+        var idx = start_idx
+        while idx < cnt:
+            var seg_len = Int(iov_ptr[unsafe_offset=idx].iov_len)
+            if seg_len <= 0:
+                idx += 1
+                continue
+            guard case .some(base) = iov_ptr[unsafe_offset=idx].iov_base else:
+                idx += 1
+                continue
+            var seg_ptr = (
+                base.unsafe_bitcast[UInt8]()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
+            if seg_len <= space:
+                unsafe_memcpy(
+                    dest=stage_ptr.unsafe_offset(stage_len),
+                    src=seg_ptr,
+                    count=seg_len,
+                )
+                stage_len += seg_len
+                idx += 1
+                if stage_len == Self._WRITE_CHAIN_COALESCE_SIZE:
+                    break
+            else:
+                unsafe_memcpy(
+                    dest=stage_ptr.unsafe_offset(stage_len),
+                    src=seg_ptr,
+                    count=space,
+                )
+                stage_len = Self._WRITE_CHAIN_COALESCE_SIZE
+                break
+        if stage_len > 0:
+            self._write_split_chain_span(
+                cp,
+                io,
+                Span[UInt8, ImmUntrackedOrigin](
+                    unsafe_ptr=stage_ptr.as_imm(),
+                    length=stage_len,
+                ),
+                deadline_ns,
+                stop_token,
+                chain,
+                total_written,
+                any_flushed,
+                mtx_guard,
+            )
+
     def write_chain_with[
         I: Io
     ](
@@ -3205,34 +3406,45 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         var iov_ptr = Pointer(to=iovs[0]).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
-        var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
-            uninitialized=True
-        )
-        var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
 
         while not chain.is_empty():
             var cnt = chain.fill_iovecs(iov_ptr, 16)
             if cnt == 0:
                 break
 
-            if cnt == 1:
-                var seg_len = Int(iovs[0].iov_len)
+            var first_idx = -1
+            var first_len = 0
+            var first_ptr = ImmPointer[
+                UInt8, ImmUntrackedOrigin
+            ].unsafe_dangling()
+            var has_second = False
+            for idx in range(cnt):
+                var seg_len = Int(iovs[idx].iov_len)
                 if seg_len <= 0:
+                    continue
+                guard case .some(base) = iovs[idx].iov_base else:
+                    continue
+                if first_idx < 0:
+                    first_idx = idx
+                    first_len = seg_len
+                    first_ptr = (
+                        base.unsafe_bitcast[UInt8]()
+                        .as_imm()
+                        .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    )
+                else:
+                    has_second = True
                     break
-                guard case .some(base) = iovs[0].iov_base else:
-                    break
-                var seg_ptr = (
-                    base.unsafe_bitcast[UInt8]()
-                    .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
-                )
+
+            if first_idx < 0:
+                break
+
+            if not has_second or first_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
                 self._write_split_chain_span(
                     cp,
                     io,
                     Span[UInt8, ImmUntrackedOrigin](
-                        unsafe_ptr=seg_ptr, length=seg_len
+                        unsafe_ptr=first_ptr, length=first_len
                     ),
                     deadline_ns,
                     stop_token,
@@ -3243,106 +3455,19 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                 )
                 continue
 
-            var stage_len = 0
-            var idx = 0
-            while idx < cnt:
-                var seg_len = Int(iovs[idx].iov_len)
-                if seg_len <= 0:
-                    idx += 1
-                    continue
-                guard case .some(base) = iovs[idx].iov_base else:
-                    idx += 1
-                    continue
-                var seg_ptr = (
-                    base.unsafe_bitcast[UInt8]()
-                    .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
-                )
-
-                if (
-                    stage_len == 0
-                    and seg_len >= Self._WRITE_CHAIN_COALESCE_SIZE
-                ):
-                    self._write_split_chain_span(
-                        cp,
-                        io,
-                        Span[UInt8, ImmUntrackedOrigin](
-                            unsafe_ptr=seg_ptr, length=seg_len
-                        ),
-                        deadline_ns,
-                        stop_token,
-                        chain,
-                        total_written,
-                        any_flushed,
-                        mtx_guard,
-                    )
-                    break
-
-                if stage_len + seg_len <= Self._WRITE_CHAIN_COALESCE_SIZE:
-                    unsafe_memcpy(
-                        dest=stage_ptr.unsafe_offset(stage_len),
-                        src=seg_ptr,
-                        count=seg_len,
-                    )
-                    stage_len += seg_len
-                    idx += 1
-                    if stage_len == Self._WRITE_CHAIN_COALESCE_SIZE:
-                        self._write_split_chain_span(
-                            cp,
-                            io,
-                            Span[UInt8, ImmUntrackedOrigin](
-                                unsafe_ptr=stage_ptr.as_imm(),
-                                length=stage_len,
-                            ),
-                            deadline_ns,
-                            stop_token,
-                            chain,
-                            total_written,
-                            any_flushed,
-                            mtx_guard,
-                        )
-                        stage_len = 0
-                        break
-                else:
-                    var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
-                    unsafe_memcpy(
-                        dest=stage_ptr.unsafe_offset(stage_len),
-                        src=seg_ptr,
-                        count=space,
-                    )
-                    stage_len = Self._WRITE_CHAIN_COALESCE_SIZE
-                    self._write_split_chain_span(
-                        cp,
-                        io,
-                        Span[UInt8, ImmUntrackedOrigin](
-                            unsafe_ptr=stage_ptr.as_imm(),
-                            length=stage_len,
-                        ),
-                        deadline_ns,
-                        stop_token,
-                        chain,
-                        total_written,
-                        any_flushed,
-                        mtx_guard,
-                    )
-                    stage_len = 0
-                    break
-
-            if stage_len > 0:
-                self._write_split_chain_span(
-                    cp,
-                    io,
-                    Span[UInt8, ImmUntrackedOrigin](
-                        unsafe_ptr=stage_ptr.as_imm(),
-                        length=stage_len,
-                    ),
-                    deadline_ns,
-                    stop_token,
-                    chain,
-                    total_written,
-                    any_flushed,
-                    mtx_guard,
-                )
+            self._write_split_chain_coalesce_step(
+                cp,
+                io,
+                iov_ptr,
+                first_idx,
+                cnt,
+                deadline_ns,
+                stop_token,
+                chain,
+                total_written,
+                any_flushed,
+                mtx_guard,
+            )
 
         if not mtx_guard:
             try:
@@ -3372,14 +3497,17 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         _ = mtx_guard^
         return total_written
 
-    def write_vectored[
+    @inline(.never)
+    def _write_vectored_coalesced[
         I: Io
-    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
-        """Coalesces up to 16 KiB from `iovs` into a single `SSL_write` record (zero heap allocs).
+    ](
+        mut self,
+        mut io: I,
+        iovs: Span[iovec, _],
+        start_idx: Int,
+    ) raises IoError -> Int:
+        """Cold helper holding the 16 KiB vectored coalescing buffer off the fast-path frame.
         """
-        var n_iovs = len(iovs)
-        if n_iovs == 0:
-            return 0
         var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
             uninitialized=True
         )
@@ -3387,8 +3515,8 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             MutUntrackedOrigin
         ]()
         var stage_len = 0
-        var first_idx = -1
-        for i in range(n_iovs):
+        var n_iovs = len(iovs)
+        for i in range(start_idx, n_iovs):
             var seg_len = Int(iovs[i].iov_len)
             if seg_len <= 0:
                 continue
@@ -3399,18 +3527,6 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                 .as_imm()
                 .unsafe_origin_cast[ImmUntrackedOrigin]()
             )
-            if stage_len == 0 and first_idx < 0:
-                first_idx = i
-                if (
-                    seg_len >= Self._WRITE_CHAIN_COALESCE_SIZE
-                    or i == n_iovs - 1
-                ):
-                    return self.write(
-                        io,
-                        Span[UInt8, ImmUntrackedOrigin](
-                            unsafe_ptr=seg_ptr, length=seg_len
-                        ),
-                    )
             var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
             var to_copy = seg_len if seg_len <= space else space
             unsafe_memcpy(
@@ -3429,6 +3545,56 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                 unsafe_ptr=stage_ptr.as_imm(), length=stage_len
             ),
         )
+
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        """Coalesces up to 16 KiB from `iovs` into a single `SSL_write` record (zero heap allocs).
+
+        Single-segment and >=16 KiB leading-segment calls bypass the 16 KiB
+        coalescing stack frame entirely.
+        """
+        var n_iovs = len(iovs)
+        if n_iovs == 0:
+            return 0
+        var first_idx = -1
+        var first_len = 0
+        var first_ptr = ImmPointer[UInt8, ImmUntrackedOrigin].unsafe_dangling()
+        var has_second = False
+        for i in range(n_iovs):
+            var seg_len = Int(iovs[i].iov_len)
+            if seg_len <= 0:
+                continue
+            guard case .some(base) = iovs[i].iov_base else:
+                continue
+            if first_idx < 0:
+                first_idx = i
+                first_len = seg_len
+                first_ptr = (
+                    base.unsafe_bitcast[UInt8]()
+                    .as_imm()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
+                if first_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
+                    return self.write(
+                        io,
+                        Span[UInt8, ImmUntrackedOrigin](
+                            unsafe_ptr=first_ptr, length=first_len
+                        ),
+                    )
+            else:
+                has_second = True
+                break
+        if first_idx < 0:
+            return 0
+        if not has_second:
+            return self.write(
+                io,
+                Span[UInt8, ImmUntrackedOrigin](
+                    unsafe_ptr=first_ptr, length=first_len
+                ),
+            )
+        return self._write_vectored_coalesced(io, iovs, first_idx)
 
     def flush[I: Io](mut self, mut io: I) raises IoError:
         guard case .some(cp) = self._core else:

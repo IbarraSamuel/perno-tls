@@ -27,6 +27,7 @@ from perno_tls.context import (
     AcceptorSnapshotGuard,
     ClientSslCtxOwner,
     ClientSslExData,
+    _recover_ctx_ex_data,
     configure_peer_verification,
 )
 from perno_tls.error import (
@@ -779,6 +780,7 @@ struct TlsSession(Deinitable, Movable):
         bio_buf_size: Int = TlsConfig.DEFAULT_BIO_BUF_SIZE,
         ignore_unexpected_eof: Bool = False,
         wait_for_peer_close_notify: Bool = False,
+        alpn_required: Bool = False,
         verify_time_secs: Optional[Int64] = None,
     ) raises TlsError -> Self:
         """Creates a Sans-I/O server `TlsSession` from an externally owned `SSL_CTX*`.
@@ -809,6 +811,7 @@ struct TlsSession(Deinitable, Movable):
             True,
             ignore_unexpected_eof=ignore_unexpected_eof,
             wait_for_peer_close_notify=wait_for_peer_close_notify,
+            alpn_required=alpn_required,
         )
 
     @staticmethod
@@ -819,12 +822,16 @@ struct TlsSession(Deinitable, Movable):
         bio_buf_size: Int = TlsConfig.DEFAULT_BIO_BUF_SIZE,
         ignore_unexpected_eof: Bool = False,
         wait_for_peer_close_notify: Bool = False,
+        alpn_required: Optional[Bool] = None,
         verify_time_secs: Optional[Int64] = None,
     ) raises TlsError -> Self:
         """Creates a server `TlsSession` pinning an atomic `AcceptorSnapshotGuard`.
         """
         if bio_buf_size < TlsConfig.MIN_BIO_BUF_SIZE:
             raise TlsError.INVALID_CONFIG
+        var eff_alpn_required = alpn_required.or_else(
+            snap_guard.alpn_required()
+        )
         var ctx = snap_guard.default_ssl_ctx()
         ref lib = backend.lib()
         guard case .some(ssl) = lib.ssl_new(ctx) else:
@@ -850,6 +857,7 @@ struct TlsSession(Deinitable, Movable):
             True,
             ignore_unexpected_eof=ignore_unexpected_eof,
             wait_for_peer_close_notify=wait_for_peer_close_notify,
+            alpn_required=eff_alpn_required,
             server_guard=Optional(snap_guard^),
         )
 
@@ -1107,7 +1115,15 @@ struct TlsSession(Deinitable, Movable):
         var rc = lib.ssl_do_handshake(self.ssl)
         if rc == 1:
             _ = lib.drain_errors()
-            if not self.is_server and self.alpn_required:
+            var need_alpn = self.alpn_required
+            if self.is_server:
+                var overridden = False
+                if case .some(ref sg) = self._server_guard:
+                    overridden = self.alpn_required != sg.alpn_required()
+                if not overridden:
+                    if case .some(ex_ptr) = _recover_ctx_ex_data(self.ssl):
+                        need_alpn = ex_ptr[].alpn_required
+            if need_alpn:
                 var alpn_ptr = ImmBytePtr.unsafe_dangling()
                 var alpn_len: c_uint = 0
                 lib.ssl_get0_alpn_selected(

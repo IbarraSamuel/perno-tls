@@ -5,7 +5,7 @@ from std.memory import MutPointer, Pointer
 from perno import Duration, IoError, SockAddr, StopToken, TcpListener, TcpStream
 from perno.spi import AsyncClose, Io
 from perno_tls.acceptor import TlsAcceptor
-from perno_tls.error import TlsError
+from perno_tls.error import TlsError, TlsErrorContext
 from perno_tls.stream import ClosingTlsStream, TlsStream
 
 
@@ -36,31 +36,84 @@ struct TlsIncoming(Movable):
         self.default_timeout = move.default_timeout
 
     def handshake[
-        I: Io
+        I: Io,
     ](
         deinit self,
         mut io: I,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
+        err_ctx: Optional[
+            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+        ] = None,
     ) raises TlsError -> TlsStream[TcpStream]:
         """Completes the TLS handshake; closes `tcp` on any error, timeout, or cancellation.
         """
         var eff_timeout = timeout if timeout else self.default_timeout
-        return self.acceptor.accept(io, self.tcp^, eff_timeout, stop_token)
+        return self.acceptor.accept(
+            io, self.tcp^, eff_timeout, stop_token, err_ctx
+        )
+
+    def handshake[
+        I: Io,
+    ](
+        deinit self,
+        mut io: I,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+        *,
+        err_ctx: MutPointer[TlsErrorContext, _],
+    ) raises TlsError -> TlsStream[TcpStream]:
+        """Ergonomic overload accepting a tracked `Pointer(to=ctx)` for `err_ctx`.
+        """
+        return self^.handshake(
+            io,
+            timeout,
+            stop_token,
+            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+        )
 
     def handshake_closing[
-        io_origin: MutOrigin, //, I: Io
+        io_origin: MutOrigin,
+        //,
+        I: Io,
     ](
         deinit self,
         ref[io_origin] io: I,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
+        err_ctx: Optional[
+            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+        ] = None,
     ) raises TlsError -> ClosingTlsStream[
         io_origin=io_origin, S=TcpStream, I=I
     ]:
         """Completes the TLS handshake and wraps the stream in a linear `ClosingTlsStream`.
         """
-        var tls = self^.handshake(io, timeout, stop_token)
+        var tls = self^.handshake(io, timeout, stop_token, err_ctx)
+        return tls^.closing(io)
+
+    def handshake_closing[
+        io_origin: MutOrigin,
+        //,
+        I: Io,
+    ](
+        deinit self,
+        ref[io_origin] io: I,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+        *,
+        err_ctx: MutPointer[TlsErrorContext, _],
+    ) raises TlsError -> ClosingTlsStream[
+        io_origin=io_origin, S=TcpStream, I=I
+    ]:
+        """Ergonomic overload accepting a tracked `Pointer(to=ctx)` for `err_ctx`.
+        """
+        var tls = self^.handshake(
+            io,
+            timeout,
+            stop_token,
+            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+        )
         return tls^.closing(io)
 
     def abort[I: Io](deinit self, mut io: I):
@@ -148,9 +201,14 @@ struct TlsListener(AsyncClose, Movable):
         return (inc^, peer^)
 
     def accept[
-        I: Io
+        I: Io,
     ](
-        mut self, mut io: I, stop_token: StopToken = StopToken()
+        mut self,
+        mut io: I,
+        stop_token: StopToken = StopToken(),
+        err_ctx: Optional[
+            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+        ] = None,
     ) raises TlsError -> TlsStream[TcpStream]:
         """Accepts a TCP socket and completes the TLS handshake (closes FD on failure).
         """
@@ -159,8 +217,32 @@ struct TlsListener(AsyncClose, Movable):
             var inc, _ = self.accept_incoming(io, stop_token)
             incoming = inc^
         except err:
-            raise TlsError.from_io_error(err)
-        return incoming^.handshake(io, self.handshake_timeout, stop_token)
+            var mapped = TlsError.from_io_error(err)
+            if case .some(ctx_ptr) = err_ctx:
+                ctx_ptr[] = self.acceptor.backend().error_context(
+                    mapped, "tls_listener_accept"
+                )
+            raise mapped
+        return incoming^.handshake(
+            io, self.handshake_timeout, stop_token, err_ctx
+        )
+
+    def accept[
+        I: Io,
+    ](
+        mut self,
+        mut io: I,
+        stop_token: StopToken = StopToken(),
+        *,
+        err_ctx: MutPointer[TlsErrorContext, _],
+    ) raises TlsError -> TlsStream[TcpStream]:
+        """Ergonomic overload accepting a tracked `Pointer(to=ctx)` for `err_ctx`.
+        """
+        return self.accept(
+            io,
+            stop_token,
+            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+        )
 
     def close[I: Io](deinit self, mut io: I) raises IoError:
         if not self._closed:
@@ -207,11 +289,32 @@ struct TlsListenerHandle[origin: MutOrigin](TrivialRegisterPassable):
 
     @inline(.always)
     def accept[
-        I: Io
+        I: Io,
     ](
-        self, mut io: I, stop_token: StopToken = StopToken()
+        self,
+        mut io: I,
+        stop_token: StopToken = StopToken(),
+        err_ctx: Optional[
+            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+        ] = None,
     ) raises TlsError -> TlsStream[TcpStream]:
-        return self._ptr[].accept(io, stop_token)
+        return self._ptr[].accept(io, stop_token, err_ctx)
+
+    @inline(.always)
+    def accept[
+        I: Io,
+    ](
+        self,
+        mut io: I,
+        stop_token: StopToken = StopToken(),
+        *,
+        err_ctx: MutPointer[TlsErrorContext, _],
+    ) raises TlsError -> TlsStream[TcpStream]:
+        return self._ptr[].accept(
+            io,
+            stop_token,
+            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+        )
 
 
 struct ClosingTlsListener[io_origin: MutOrigin, //, I: Io](

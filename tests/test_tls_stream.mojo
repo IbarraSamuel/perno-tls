@@ -1,9 +1,12 @@
-from std.collections import List
-from std.memory import ArcPointer, MutPointer
-from std.sys import size_of
+from std.atomic import Atomic
+from std.collections import Array, List
+from std.collections.string.string_span import _get_kgen_string
+from std.memory import ArcPointer, MutPointer, Pointer
+from std.sys import align_of, size_of
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import (
+    AsyncPipe,
     Duration,
     FiberIo,
     IoError,
@@ -13,6 +16,7 @@ from perno import (
     StopToken,
     TcpListener,
     TcpStream,
+    UnixStream,
     sim_run,
 )
 from perno.bytes import BufChain, Bytes
@@ -32,6 +36,7 @@ from perno.spi import (
 from perno_tls import (
     CertKeyPair,
     ClientAuthMode,
+    KeylogCallbackFn,
     MaybeTlsStream,
     RootCertStore,
     SessionCacheConfig,
@@ -44,6 +49,7 @@ from perno_tls import (
     TlsConnector,
     TlsError,
     TlsErrorCode,
+    TlsErrorContext,
     TlsIncoming,
     TlsListener,
     TlsListenerHandle,
@@ -55,7 +61,13 @@ from perno_tls import (
 )
 from perno_tls._compat import rebind_var
 from perno_tls.backend.openssl3 import OpenSsl3Backend
+from perno_tls.error import (
+    X509_V_ERR_CERT_HAS_EXPIRED,
+    X509_V_ERR_HOSTNAME_MISMATCH,
+)
 from perno_tls.spi import (
+    AsyncReadWith,
+    AsyncWriteWith,
     ClientSslCtxGuard,
     ClientSslCtxOwner,
     ServerSnapshotController,
@@ -1396,6 +1408,950 @@ def test_connect_addr_deadline_wbio_wraparound_and_abort_sync() raises:
 
     assert_true(
         with_default_runtime[Bool, _live_abort_sync](
+            RuntimeConfig(num_p_shards=1)
+        )
+    )
+
+
+# ===-----------------------------------------------------------------------===#
+# P1-10: Server-Side `alpn_required=True` Enforcement (incl. No-ALPN Clients)
+# ===-----------------------------------------------------------------------===#
+
+
+def test_server_alpn_required_rejects_missing_and_accepts_matching() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var s_chain = server_chain_pem()
+        var alt_pair = CertKeyPair.from_pem_bytes(
+            ALT_CERT_PEM.as_bytes(), ALT_KEY_PEM.as_bytes()
+        )
+        var sni_entries = List[SniEntry]()
+        # Per-SNI override: api.perno.test allows omitting ALPN despite server default
+        sni_entries.append(
+            SniEntry(
+                "api.perno.test",
+                alt_pair^,
+                alpn_required=Optional(False),
+            )
+        )
+
+        var srv_alpn = List[String]()
+        srv_alpn.append(String("h2"))
+        var srv_cfg = TlsServerConfig(
+            CertKeyPair.from_pem_bytes(
+                s_chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+            ),
+            sni_entries=sni_entries^,
+            tls_config=TlsConfig(
+                alpn_protocols=srv_alpn^,
+                alpn_required=True,
+            ),
+        )
+        var acceptor = TlsAcceptor(srv_cfg^)
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        var cli_no_alpn = _make_connector(alpn="")
+        var cli_wrong_alpn = _make_connector(alpn="http/1.1")
+        var cli_match_alpn = _make_connector(alpn="h2")
+
+        with listener^.closing(io) as l:
+            var lptr = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+
+            # 1) Client omits ALPN extension -> server MUST reject with ALPN_MISMATCH
+            var srv_err_no_alpn = TlsError.OK
+            var srv_ctx_no_alpn = TlsErrorContext()
+            var err1_ptr = Pointer(to=srv_err_no_alpn).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var ctx1_ptr = Pointer(to=srv_ctx_no_alpn).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            with io.scope() as grp:
+
+                def _srv_expect_no_alpn(
+                    mut io2: FiberIo[SimProactor],
+                    var arg: Tuple[
+                        MutPointer[TlsListener, MutUntrackedOrigin],
+                        MutPointer[TlsError, MutUntrackedOrigin],
+                        MutPointer[TlsErrorContext, MutUntrackedOrigin],
+                    ],
+                ) raises:
+                    try:
+                        var s = arg[0][].accept(io2, err_ctx=Optional(arg[2]))
+                        s^.abort(io2)
+                    except err:
+                        arg[1][] = err
+
+                grp[].spawn(
+                    io,
+                    (lptr, err1_ptr, ctx1_ptr),
+                    _srv_expect_no_alpn,
+                    usable_stack_bytes=262144,
+                )
+                try:
+                    var c = cli_no_alpn.connect_addr(io, addr, "localhost")
+                    var b = Array[UInt8, 4](fill=UInt8(0))
+                    try:
+                        _ = c.read(io, Span(b))
+                    except:
+                        pass
+                    c^.abort(io)
+                except:
+                    pass
+            assert_equal(srv_err_no_alpn, TlsError.ALPN_MISMATCH)
+            assert_equal(srv_ctx_no_alpn.err, TlsError.ALPN_MISMATCH)
+
+            # 2) Client sends mismatched ALPN ("http/1.1") -> server rejects with ALPN_MISMATCH
+            var srv_err_mismatch = TlsError.OK
+            var err2_ptr = Pointer(to=srv_err_mismatch).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            with io.scope() as grp:
+
+                def _srv_expect_mismatch(
+                    mut io2: FiberIo[SimProactor],
+                    var arg: Tuple[
+                        MutPointer[TlsListener, MutUntrackedOrigin],
+                        MutPointer[TlsError, MutUntrackedOrigin],
+                    ],
+                ) raises:
+                    try:
+                        var s = arg[0][].accept(io2)
+                        s^.abort(io2)
+                    except err:
+                        arg[1][] = err
+
+                grp[].spawn(
+                    io,
+                    (lptr, err2_ptr),
+                    _srv_expect_mismatch,
+                    usable_stack_bytes=262144,
+                )
+                var cli_failed = False
+                try:
+                    var c = cli_wrong_alpn.connect_addr(io, addr, "localhost")
+                    c^.abort(io)
+                except:
+                    cli_failed = True
+                assert_true(cli_failed)
+            assert_equal(srv_err_mismatch, TlsError.ALPN_MISMATCH)
+
+            # 3) Client sends matching ALPN ("h2") -> succeeds on both sides
+            with io.scope() as grp:
+
+                def _srv_echo_h2(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var s = lp[].accept(io2)
+                    with s^.closing(io2) as g:
+                        guard case .some(alpn_s) = g.selected_alpn() else:
+                            raise Error("expected server ALPN h2")
+                        assert_equal(String(alpn_s), "h2")
+                        var buf = Array[UInt8, 4](fill=UInt8(0))
+                        read_exact(g[], io2, Span(buf))
+                        g.write_all(io2, Span(buf))
+
+                grp[].spawn(io, lptr, _srv_echo_h2, usable_stack_bytes=262144)
+                var c = cli_match_alpn.connect_addr(io, addr, "localhost")
+                with c^.closing(io) as cg:
+                    guard case .some(alpn_c) = cg.selected_alpn() else:
+                        raise Error("expected client ALPN h2")
+                    assert_equal(String(alpn_c), "h2")
+                    cg.write_all(io, Bytes.from_static("ping").as_span())
+                    var out = Array[UInt8, 4](fill=UInt8(0))
+                    read_exact(cg[], io, Span(out))
+                    assert_equal(String(unsafe_from_utf8=Span(out)), "ping")
+
+            # 4) Per-SNI override (`api.perno.test`, `alpn_required=False`): no-ALPN client succeeds
+            with io.scope() as grp:
+
+                def _srv_echo_sni_opt(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var s = lp[].accept(io2)
+                    with s^.closing(io2) as g:
+                        assert_true(g.selected_alpn() is None)
+                        var buf = Array[UInt8, 2](fill=UInt8(0))
+                        read_exact(g[], io2, Span(buf))
+                        g.write_all(io2, Span(buf))
+
+                grp[].spawn(
+                    io, lptr, _srv_echo_sni_opt, usable_stack_bytes=262144
+                )
+                var c = cli_no_alpn.connect_addr(io, addr, "api.perno.test")
+                with c^.closing(io) as cg:
+                    assert_true(cg.selected_alpn() is None)
+                    cg.write_all(io, Bytes.from_static("ok").as_span())
+                    var out = Array[UInt8, 2](fill=UInt8(0))
+                    read_exact(cg[], io, Span(out))
+                    assert_equal(String(unsafe_from_utf8=Span(out)), "ok")
+
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+# ===-----------------------------------------------------------------------===#
+# P1-12: Handshake `err_ctx` Capture on `TlsConnector` & `TlsAcceptor`
+# ===-----------------------------------------------------------------------===#
+
+
+def test_handshake_err_ctx_capture_connector_and_acceptor() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var s_chain = server_chain_pem()
+        var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+        var connector = _make_connector(alpn="h2")
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+
+        with listener^.closing(io) as l:
+            var lptr = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+
+            # 1) Client hostname mismatch: captures X509_V_ERR_HOSTNAME_MISMATCH + ossl_reason
+            with io.scope() as grp:
+
+                def _srv_ignore(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    try:
+                        var s = lp[].accept(io2)
+                        s^.abort(io2)
+                    except:
+                        pass
+
+                grp[].spawn(io, lptr, _srv_ignore, usable_stack_bytes=262144)
+                var cli_ctx = TlsErrorContext()
+                var cli_err = TlsError.OK
+                try:
+                    var c = connector.connect_addr(
+                        io,
+                        addr,
+                        "wrong-host.invalid",
+                        err_ctx=Pointer(to=cli_ctx),
+                    )
+                    c^.abort(io)
+                except err:
+                    cli_err = err
+                assert_equal(cli_err, TlsError.HOSTNAME_MISMATCH)
+                assert_equal(cli_ctx.err, TlsError.HOSTNAME_MISMATCH)
+                assert_equal(cli_ctx.verify_code, X509_V_ERR_HOSTNAME_MISMATCH)
+                assert_equal(
+                    cli_ctx.last_error().verify_code,
+                    X509_V_ERR_HOSTNAME_MISMATCH,
+                )
+                assert_true(cli_ctx.ossl_err != UInt64(0))
+                assert_true(cli_ctx.ossl_reason.byte_length() > 0)
+
+            # 2) Happy path with `err_ctx` supplied leaves `err_ctx.err == TlsError.OK`
+            with io.scope() as grp:
+
+                def _srv_ok(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    var s_ctx = TlsErrorContext()
+                    var s = lp[].accept(io2, err_ctx=Pointer(to=s_ctx))
+                    assert_equal(s_ctx.err, TlsError.OK)
+                    s^.close(io2)
+
+                grp[].spawn(io, lptr, _srv_ok, usable_stack_bytes=262144)
+                var ok_ctx = TlsErrorContext()
+                var c = connector.connect_addr(
+                    io, addr, "localhost", err_ctx=Pointer(to=ok_ctx)
+                )
+                assert_equal(ok_ctx.err, TlsError.OK)
+                c^.close(io)
+
+        # 3) Expired certificate: captures X509_V_ERR_CERT_HAS_EXPIRED (10)
+        _set_sim_proactor_wall_secs(io, EXPIRED_NOT_AFTER_SECS + 10_000)
+        var exp_acc = TlsAcceptor(
+            TlsServerConfig(
+                CertKeyPair.from_pem_bytes(
+                    EXPIRED_CERT_PEM.as_bytes(), EXPIRED_KEY_PEM.as_bytes()
+                )
+            )
+        )
+        var exp_l = TlsListener.bind(io, SockAddr.loopback(0), exp_acc.copy())
+        var exp_addr = exp_l.local_addr()
+        with exp_l^.closing(io) as el:
+            var elptr = el._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv_exp(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                ) raises:
+                    try:
+                        var s = lp[].accept(io2)
+                        s^.abort(io2)
+                    except:
+                        pass
+
+                grp[].spawn(io, elptr, _srv_exp, usable_stack_bytes=262144)
+                var exp_ctx = TlsErrorContext()
+                var exp_err = TlsError.OK
+                try:
+                    var c = connector.connect_addr(
+                        io,
+                        exp_addr,
+                        "expired.example.com",
+                        err_ctx=Pointer(to=exp_ctx),
+                    )
+                    c^.abort(io)
+                except err:
+                    exp_err = err
+                assert_equal(exp_err, TlsError.EXPIRED_CERT)
+                assert_equal(exp_ctx.err, TlsError.EXPIRED_CERT)
+                assert_equal(exp_ctx.verify_code, X509_V_ERR_CERT_HAS_EXPIRED)
+                assert_true(exp_ctx.ossl_err != UInt64(0))
+                assert_true(exp_ctx.ossl_reason.byte_length() > 0)
+
+        # 4) Server-side mTLS `REQUIRED` missing client cert: captures `NO_PEER_CERT` + `ossl_reason`
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        var ca_store = RootCertStore.empty()
+        _ = ca_store.add_pem_bytes(CA_CERT_PEM.as_bytes())
+        var mtls_acc = TlsAcceptor(
+            TlsServerConfig(
+                CertKeyPair.from_pem_bytes(
+                    s_chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+                ),
+                client_auth=ClientAuthMode.REQUIRED,
+                client_ca_store=Optional(ca_store^),
+            )
+        )
+        var mtls_l = TlsListener.bind(io, SockAddr.loopback(0), mtls_acc.copy())
+        var mtls_addr = mtls_l.local_addr()
+        with mtls_l^.closing(io) as ml:
+            var mlptr = ml._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            var srv_mtls_err = TlsError.OK
+            var srv_mtls_ctx = TlsErrorContext()
+            var err_p = Pointer(to=srv_mtls_err).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var ctx_p = Pointer(to=srv_mtls_ctx).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            with io.scope() as grp:
+
+                def _srv_mtls(
+                    mut io2: FiberIo[SimProactor],
+                    var arg: Tuple[
+                        MutPointer[TlsListener, MutUntrackedOrigin],
+                        MutPointer[TlsError, MutUntrackedOrigin],
+                        MutPointer[TlsErrorContext, MutUntrackedOrigin],
+                    ],
+                ) raises:
+                    var inc, _ = arg[0][].accept_incoming(io2)
+                    try:
+                        var s = inc^.handshake(io2, err_ctx=Optional(arg[2]))
+                        s^.abort(io2)
+                    except err:
+                        arg[1][] = err
+
+                grp[].spawn(
+                    io,
+                    (mlptr, err_p, ctx_p),
+                    _srv_mtls,
+                    usable_stack_bytes=262144,
+                )
+                try:
+                    var c = connector.connect_addr(io, mtls_addr, "localhost")
+                    var b = Array[UInt8, 4](fill=UInt8(0))
+                    try:
+                        _ = c.read(io, Span(b))
+                    except:
+                        pass
+                    c^.abort(io)
+                except:
+                    pass
+            assert_true(
+                srv_mtls_err == TlsError.NO_PEER_CERT
+                or srv_mtls_err == TlsError.HANDSHAKE_FAILED
+            )
+            assert_equal(srv_mtls_ctx.err, srv_mtls_err)
+            assert_true(srv_mtls_ctx.ossl_err != UInt64(0))
+            assert_true(srv_mtls_ctx.ossl_reason.byte_length() > 0)
+
+        # 5) Server-side `strict_sni=True` unrecognized SNI: captures `SNI_UNRECOGNIZED` + `ossl_reason`
+        var strict_acc = TlsAcceptor(
+            TlsServerConfig(
+                CertKeyPair.from_pem_bytes(
+                    s_chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+                ),
+                strict_sni=True,
+            )
+        )
+        var strict_l = TlsListener.bind(
+            io, SockAddr.loopback(0), strict_acc.copy()
+        )
+        var strict_addr = strict_l.local_addr()
+        with strict_l^.closing(io) as sl:
+            var slptr = sl._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            var srv_sni_err = TlsError.OK
+            var srv_sni_ctx = TlsErrorContext()
+            var serr_p = Pointer(to=srv_sni_err).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var sctx_p = Pointer(to=srv_sni_ctx).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            with io.scope() as grp:
+
+                def _srv_sni(
+                    mut io2: FiberIo[SimProactor],
+                    var arg: Tuple[
+                        MutPointer[TlsListener, MutUntrackedOrigin],
+                        MutPointer[TlsError, MutUntrackedOrigin],
+                        MutPointer[TlsErrorContext, MutUntrackedOrigin],
+                    ],
+                ) raises:
+                    var inc, _ = arg[0][].accept_incoming(io2)
+                    try:
+                        var s = inc^.handshake(io2, err_ctx=Optional(arg[2]))
+                        s^.abort(io2)
+                    except err:
+                        arg[1][] = err
+
+                grp[].spawn(
+                    io,
+                    (slptr, serr_p, sctx_p),
+                    _srv_sni,
+                    usable_stack_bytes=262144,
+                )
+                var cli_sni_err = TlsError.OK
+                var cli_sni_ctx = TlsErrorContext()
+                try:
+                    var c = connector.connect_addr(
+                        io,
+                        strict_addr,
+                        "unknown.example.test",
+                        err_ctx=Pointer(to=cli_sni_ctx),
+                    )
+                    c^.abort(io)
+                except err:
+                    cli_sni_err = err
+                assert_equal(cli_sni_err, TlsError.SNI_UNRECOGNIZED)
+                assert_equal(cli_sni_ctx.err, TlsError.SNI_UNRECOGNIZED)
+                assert_true(cli_sni_ctx.ossl_err != UInt64(0))
+                assert_true(cli_sni_ctx.ossl_reason.byte_length() > 0)
+            assert_true(
+                srv_sni_err == TlsError.SNI_UNRECOGNIZED
+                or srv_sni_err == TlsError.HANDSHAKE_FAILED
+            )
+            assert_equal(srv_sni_ctx.err, srv_sni_err)
+            assert_true(srv_sni_ctx.ossl_err != UInt64(0))
+            assert_true(srv_sni_ctx.ossl_reason.byte_length() > 0)
+
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+# ===-----------------------------------------------------------------------===#
+# P1-11: Non-`TcpStream` (`UnixStream`, `AsyncPipe`, Custom `AsyncReadWith`)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _CustomCtrlStream(
+    AsyncRead, AsyncReadWith, AsyncWrite, AsyncWriteWith, Movable
+):
+    var read_with_calls: Int
+    var write_with_calls: Int
+    var saw_timeout: Bool
+    var saw_stop: Bool
+
+    def __init__(out self):
+        self.read_with_calls = 0
+        self.write_with_calls = 0
+        self.saw_timeout = False
+        self.saw_stop = False
+
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        _ = buf
+        raise IoError.NOT_SUPPORTED
+
+    def read_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        self.read_with_calls += 1
+        if timeout:
+            self.saw_timeout = True
+        if stop_token.stop_possible():
+            self.saw_stop = True
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if timeout:
+            raise IoError.TIMED_OUT
+        return 0
+
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        _ = data
+        raise IoError.NOT_SUPPORTED
+
+    def write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        self.write_with_calls += 1
+        if timeout:
+            self.saw_timeout = True
+        if stop_token.stop_possible():
+            self.saw_stop = True
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        return len(data)
+
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        pass
+
+
+def test_non_tcp_unix_pipe_and_custom_timeout_stop() raises:
+    def _live_non_tcp[P: Proactor](mut rt: Runtime[P]) raises -> Bool:
+        def _entry(mut io: FiberIo[P]) raises -> Bool:
+            var s_chain = server_chain_pem()
+            var acceptor = _make_acceptor(s_chain, SERVER_KEY_PEM)
+            var connector = _make_connector(alpn="h2")
+
+            # 1) `TlsStream[UnixStream]`: handshake, echo, read_with(timeout), read_with(stop_token)
+            var u_srv, u_cli = UnixStream.pair(io)
+            var stop_src = StopSource()
+            var stop_tok = stop_src.token()
+            var stop_ptr = Pointer(to=stop_src).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var acc_copy = acceptor.copy()
+
+            with io.scope() as grp:
+
+                def _unix_srv(
+                    mut io2: FiberIo[P],
+                    var arg: Tuple[UnixStream, TlsAcceptor],
+                ) raises:
+                    var (us, acc) = arg^
+                    var s = acc.accept(io2, us^)
+                    with s^.closing(io2) as g:
+                        var buf = Array[UInt8, 4](fill=UInt8(0))
+                        read_exact(g[], io2, Span(buf))
+                        g.write_all(io2, Span(buf))
+                        # Hold open so client's timed read and stopped read actually wait
+                        io2.sleep(Duration.ms(120))
+
+                grp[].spawn(
+                    io,
+                    (u_srv^, acc_copy^),
+                    _unix_srv,
+                    usable_stack_bytes=262144,
+                )
+
+                var tls_u = connector.connect(io, u_cli^, "localhost")
+                with tls_u^.closing(io) as cg:
+                    cg.write_all(io, Bytes.from_static("unix").as_span())
+                    var out = Array[UInt8, 4](fill=UInt8(0))
+                    read_exact(cg[], io, Span(out))
+                    assert_equal(String(unsafe_from_utf8=Span(out)), "unix")
+
+                    # Timeout on idle UnixStream TLS peer -> TIMED_OUT
+                    var got_timeout = False
+                    try:
+                        _ = cg.read_with(
+                            io, Span(out), timeout=Optional(Duration.ms(25))
+                        )
+                    except err:
+                        got_timeout = err == IoError.TIMED_OUT
+                    assert_true(got_timeout)
+
+                    # Cooperative StopToken cancellation while blocked in UnixStream read_with -> STOPPED
+                    with io.scope() as sgrp:
+
+                        def _stopper(
+                            mut io3: FiberIo[P],
+                            var sp: MutPointer[StopSource, MutUntrackedOrigin],
+                        ) raises:
+                            io3.sleep(Duration.ms(20))
+                            _ = sp[].request_stop(io3.worker())
+
+                        sgrp[].spawn(io, stop_ptr, _stopper)
+                        var got_stop = False
+                        try:
+                            _ = cg.read_with(
+                                io,
+                                Span(out),
+                                timeout=Optional(Duration.secs(5)),
+                                stop_token=stop_tok,
+                            )
+                        except err:
+                            got_stop = err == IoError.STOPPED
+                        assert_true(got_stop)
+            _ = stop_src^
+
+            # 2) `MaybeTlsStream[UnixStream]` plain mode: timeout, stop_token, and write_chain_with
+            var mu_a, mu_b = UnixStream.pair(io)
+            var m_plain = MaybeTlsStream[UnixStream].plain(mu_a^)
+            with m_plain^.closing(io) as mp:
+                var mbuf = Array[UInt8, 8](fill=UInt8(0))
+                var mu_to = False
+                try:
+                    _ = mp.read_with(
+                        io, Span(mbuf), timeout=Optional(Duration.ms(20))
+                    )
+                except err:
+                    mu_to = err == IoError.TIMED_OUT
+                assert_true(mu_to)
+
+                var mstop = StopSource()
+                var mtok = mstop.token()
+                var msp = Pointer(to=mstop).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                with io.scope() as sgrp:
+
+                    def _mstopper(
+                        mut io3: FiberIo[P],
+                        var sp: MutPointer[StopSource, MutUntrackedOrigin],
+                    ) raises:
+                        io3.sleep(Duration.ms(15))
+                        _ = sp[].request_stop(io3.worker())
+
+                    sgrp[].spawn(io, msp, _mstopper)
+                    var mu_stop = False
+                    try:
+                        _ = mp.read_with(
+                            io,
+                            Span(mbuf),
+                            timeout=Optional(Duration.secs(5)),
+                            stop_token=mtok,
+                        )
+                    except err:
+                        mu_stop = err == IoError.STOPPED
+                    assert_true(mu_stop)
+                _ = mstop^
+
+                var chain = BufChain()
+                chain.push(Bytes.from_static("hi-"))
+                chain.push(Bytes.from_static("unix"))
+                var wn = mp.write_chain_with(
+                    io, chain, timeout=Optional(Duration.secs(1))
+                )
+                assert_equal(wn, 7)
+                read_exact(mu_b, io, Span(mbuf)[0:7])
+                assert_equal(
+                    String(unsafe_from_utf8=Span(mbuf)[0:7]), "hi-unix"
+                )
+            mu_b^.close(io)
+
+            # 3) `MaybeTlsStream[AsyncPipe]`: timeout & stop_token on idle pipe
+            var pr, pw = AsyncPipe.pair(io)
+            var m_pipe = MaybeTlsStream[AsyncPipe].plain(pr^)
+            with m_pipe^.closing(io) as pguard:
+                var pbuf = Array[UInt8, 8](fill=UInt8(0))
+                var pipe_to = False
+                try:
+                    _ = pguard.read_with(
+                        io, Span(pbuf), timeout=Optional(Duration.ms(20))
+                    )
+                except err:
+                    pipe_to = err == IoError.TIMED_OUT
+                assert_true(pipe_to)
+
+                var pstop = StopSource()
+                var ptok = pstop.token()
+                var psp = Pointer(to=pstop).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                with io.scope() as sgrp:
+
+                    def _pstopper(
+                        mut io3: FiberIo[P],
+                        var sp: MutPointer[StopSource, MutUntrackedOrigin],
+                    ) raises:
+                        io3.sleep(Duration.ms(15))
+                        _ = sp[].request_stop(io3.worker())
+
+                    sgrp[].spawn(io, psp, _pstopper)
+                    var pipe_stop = False
+                    try:
+                        _ = pguard.read_with(
+                            io,
+                            Span(pbuf),
+                            timeout=Optional(Duration.secs(5)),
+                            stop_token=ptok,
+                        )
+                    except err:
+                        pipe_stop = err == IoError.STOPPED
+                    assert_true(pipe_stop)
+                _ = pstop^
+
+                pw.write_all(io, "pipe")
+                var got_n = pguard.read_with(
+                    io, Span(pbuf)[0:4], timeout=Optional(Duration.secs(1))
+                )
+                assert_equal(got_n, 4)
+                assert_equal(String(unsafe_from_utf8=Span(pbuf)[0:4]), "pipe")
+            pw.close(io)
+
+            # 4) Custom stream implementing `AsyncReadWith & AsyncWriteWith`
+            var custom = MaybeTlsStream[_CustomCtrlStream].plain(
+                _CustomCtrlStream()
+            )
+            var cbuf = Array[UInt8, 4](fill=UInt8(0))
+            var csrc = StopSource()
+            var ctok = csrc.token()
+            var custom_to = False
+            try:
+                _ = custom.read_with(
+                    io,
+                    Span(cbuf),
+                    timeout=Optional(Duration.ms(10)),
+                    stop_token=ctok,
+                )
+            except err:
+                custom_to = err == IoError.TIMED_OUT
+            assert_true(custom_to)
+            var cw = custom.write_with(
+                io,
+                Bytes.from_static("ab").as_span(),
+                timeout=Optional(Duration.ms(10)),
+                stop_token=ctok,
+            )
+            assert_equal(cw, 2)
+            custom^.abort(io)
+
+            return True
+
+        return rt.run_fiber(_entry)
+
+    assert_true(
+        with_default_runtime[Bool, _live_non_tcp](RuntimeConfig(num_p_shards=1))
+    )
+
+
+# ===-----------------------------------------------------------------------===#
+# P1-14: `release_buffers=True` & `keylog_cb` (TLS 1.3, TLS 1.2, & Reload)
+# ===-----------------------------------------------------------------------===#
+
+comptime _KEYLOG_ZERO: UInt64 = 0
+
+
+@inline(.never)
+def _test_keylog_tls13_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+    var raw = Pointer[UInt64, MutUntrackedOrigin](
+        kgen_pointer=__mlir_op.`pop.global_alloc`[
+            name=_get_kgen_string["_perno_tls_test_keylog_tls13_cnt"](),
+            count=Int(1).__mlir_index__(),
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            alignment=align_of[UInt64]().__mlir_index__(),
+            initializer=_KEYLOG_ZERO,
+        ]()
+    )
+    return raw.unsafe_bitcast[Atomic[UInt64]]()
+
+
+@inline(.never)
+def _test_keylog_tls12_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+    var raw = Pointer[UInt64, MutUntrackedOrigin](
+        kgen_pointer=__mlir_op.`pop.global_alloc`[
+            name=_get_kgen_string["_perno_tls_test_keylog_tls12_cnt"](),
+            count=Int(1).__mlir_index__(),
+            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            alignment=align_of[UInt64]().__mlir_index__(),
+            initializer=_KEYLOG_ZERO,
+        ]()
+    )
+    return raw.unsafe_bitcast[Atomic[UInt64]]()
+
+
+def _test_keylog_cb(line: StringSpan):
+    if "TRAFFIC_SECRET" in line:
+        _ = _test_keylog_tls13_slot()[].fetch_add[ordering=.relaxed](UInt64(1))
+    elif "CLIENT_RANDOM" in line:
+        _ = _test_keylog_tls12_slot()[].fetch_add[ordering=.relaxed](UInt64(1))
+
+
+def test_release_buffers_and_keylog_cb_live_and_reload() raises:
+    _test_keylog_tls13_slot()[].store[ordering=.release](UInt64(0))
+    _test_keylog_tls12_slot()[].store[ordering=.release](UInt64(0))
+
+    def _live_rb_keylog[P: Proactor](mut rt: Runtime[P]) raises -> Bool:
+        def _entry(mut io: FiberIo[P]) raises -> Bool:
+            var s_chain = server_chain_pem()
+            var srv_pair = CertKeyPair.from_pem_bytes(
+                s_chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+            )
+            var alt_pair = CertKeyPair.from_pem_bytes(
+                ALT_CERT_PEM.as_bytes(), ALT_KEY_PEM.as_bytes()
+            )
+            var acceptor = TlsAcceptor(
+                TlsServerConfig(
+                    srv_pair.copy(),
+                    tls_config=TlsConfig(
+                        release_buffers=True,
+                        keylog_cb=Optional[KeylogCallbackFn](_test_keylog_cb),
+                    ),
+                )
+            )
+
+            var roots13 = RootCertStore.empty()
+            _ = roots13.add_pem_bytes(CA_CERT_PEM.as_bytes())
+            var cli13 = TlsConnector(
+                TlsClientConfig(
+                    root_store=Optional(roots13^),
+                    tls_config=TlsConfig(
+                        preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                        release_buffers=True,
+                        keylog_cb=Optional[KeylogCallbackFn](_test_keylog_cb),
+                    ),
+                )
+            )
+
+            var roots12 = RootCertStore.empty()
+            _ = roots12.add_pem_bytes(CA_CERT_PEM.as_bytes())
+            var cli12 = TlsConnector(
+                TlsClientConfig(
+                    root_store=Optional(roots12^),
+                    tls_config=TlsConfig(
+                        min_version=Optional(TlsVersion.TLS_1_2),
+                        max_version=Optional(TlsVersion.TLS_1_2),
+                        release_buffers=True,
+                        keylog_cb=Optional[KeylogCallbackFn](_test_keylog_cb),
+                    ),
+                )
+            )
+
+            var listener = TlsListener.bind(
+                io, SockAddr.loopback(0), acceptor.copy()
+            )
+            var addr = listener.local_addr()
+
+            with listener^.closing(io) as l:
+                var lptr = l._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+
+                # 1) TLS 1.3 handshake + split duplex echo with release_buffers=True & keylog_cb
+                with io.scope() as grp:
+
+                    def _srv_13(
+                        mut io2: FiberIo[P],
+                        var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                    ) raises:
+                        var s = lp[].accept(io2)
+                        var rh, wh = s^.into_split(io2)
+                        with rh^.closing(io2) as r, wh^.closing(io2) as w:
+                            var buf = List[UInt8]()
+                            buf.resize(24_000, UInt8(0))
+                            read_exact(r[], io2, Span(buf))
+                            w.write_all(io2, Span(buf))
+
+                    grp[].spawn(io, lptr, _srv_13, usable_stack_bytes=262144)
+                    var c = cli13.connect_addr(io, addr, "localhost")
+                    with c^.closing(io) as cg:
+                        var payload = List[UInt8]()
+                        payload.resize(24_000, UInt8(0x5A))
+                        cg.write_all(io, Span(payload))
+                        var resp = List[UInt8]()
+                        resp.resize(24_000, UInt8(0))
+                        read_exact(cg[], io, Span(resp))
+                        assert_equal(resp[0], UInt8(0x5A))
+                        assert_equal(resp[23_999], UInt8(0x5A))
+
+                var cnt13_before = _test_keylog_tls13_slot()[].load[
+                    ordering=.acquire
+                ]()
+                assert_true(cnt13_before >= UInt64(4))
+
+                # 2) Reload acceptor (preserving keylog_cb & release_buffers=True) + rotate tickets
+                var sni_entries = List[SniEntry]()
+                sni_entries.append(SniEntry("api.perno.test", alt_pair^))
+                acceptor.reload(
+                    TlsServerConfig(
+                        srv_pair.copy(),
+                        sni_entries=sni_entries^,
+                        tls_config=TlsConfig(
+                            release_buffers=True,
+                            keylog_cb=Optional[KeylogCallbackFn](
+                                _test_keylog_cb
+                            ),
+                        ),
+                    )
+                )
+                acceptor.rotate_ticket_keys_random()
+
+                # 3) Post-reload TLS 1.3 + TLS 1.2 handshakes both invoke keylog_cb
+                with io.scope() as grp:
+
+                    def _srv_post_reload(
+                        mut io2: FiberIo[P],
+                        var lp: MutPointer[TlsListener, MutUntrackedOrigin],
+                    ) raises:
+                        for _ in range(2):
+                            var s = lp[].accept(io2)
+                            with s^.closing(io2) as g:
+                                var b = Array[UInt8, 4](fill=UInt8(0))
+                                read_exact(g[], io2, Span(b))
+                                g.write_all(io2, Span(b))
+
+                    grp[].spawn(
+                        io, lptr, _srv_post_reload, usable_stack_bytes=262144
+                    )
+
+                    var c13 = cli13.connect_addr(io, addr, "api.perno.test")
+                    with c13^.closing(io) as g13:
+                        g13.write_all(io, Bytes.from_static("r13!").as_span())
+                        var out = Array[UInt8, 4](fill=UInt8(0))
+                        read_exact(g13[], io, Span(out))
+                        assert_equal(String(unsafe_from_utf8=Span(out)), "r13!")
+
+                    var c12 = cli12.connect_addr(io, addr, "localhost")
+                    with c12^.closing(io) as g12:
+                        assert_equal(
+                            g12.protocol_version().or_else(TlsVersion.TLS_1_3),
+                            TlsVersion.TLS_1_2,
+                        )
+                        g12.write_all(io, Bytes.from_static("r12!").as_span())
+                        var out = Array[UInt8, 4](fill=UInt8(0))
+                        read_exact(g12[], io, Span(out))
+                        assert_equal(String(unsafe_from_utf8=Span(out)), "r12!")
+
+                var cnt13_after = _test_keylog_tls13_slot()[].load[
+                    ordering=.acquire
+                ]()
+                var cnt12_after = _test_keylog_tls12_slot()[].load[
+                    ordering=.acquire
+                ]()
+                assert_true(cnt13_after > cnt13_before)
+                assert_true(cnt12_after >= UInt64(2))
+
+            return True
+
+        return rt.run_fiber(_entry)
+
+    assert_true(
+        with_default_runtime[Bool, _live_rb_keylog](
             RuntimeConfig(num_p_shards=1)
         )
     )

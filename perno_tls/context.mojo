@@ -214,13 +214,13 @@ struct SslCtxExData(Deinitable, Movable):
     """Immutable per-`SSL_CTX` callback state attached at `ssl_ctx_ex_index()`.
     """
 
-    var lib_ptr: MutPointer[OpenSslLib, MutUntrackedOrigin]
+    var lib_ptr: ImmPointer[OpenSslLib, ImmUntrackedOrigin]
     var alpn_wire: List[UInt8]
     var alpn_required: Bool
     var ocsp_der: List[UInt8]
     var keylog_cb: Optional[KeylogCallbackFn]
     var ticket_snapshot: Optional[
-        MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+        ImmPointer[TicketKeySnapshot, ImmUntrackedOrigin]
     ]
     var session_cache_ptr: Optional[
         MutPointer[SessionCacheState, MutUntrackedOrigin]
@@ -228,13 +228,13 @@ struct SslCtxExData(Deinitable, Movable):
 
     def __init__(
         out self,
-        lib_ptr: MutPointer[OpenSslLib, MutUntrackedOrigin],
+        lib_ptr: ImmPointer[OpenSslLib, ImmUntrackedOrigin],
         var alpn_wire: List[UInt8],
         alpn_required: Bool,
         var ocsp_der: List[UInt8],
         keylog_cb: Optional[KeylogCallbackFn],
         ticket_snapshot: Optional[
-            MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+            ImmPointer[TicketKeySnapshot, ImmUntrackedOrigin]
         ],
         session_cache_ptr: Optional[
             MutPointer[SessionCacheState, MutUntrackedOrigin]
@@ -470,7 +470,7 @@ def _ocsp_status_cb(ssl: Opaque, arg: OpaqueOpt) abi("C") -> c_int:
     if n <= 0:
         return SSL_TLSEXT_ERR_NOACK
 
-    ref lib = ex_ptr[].lib_ptr.as_imm()[]
+    ref lib = ex_ptr[].lib_ptr[]
     guard case .some(buf) = lib.crypto_malloc(c_size_t(n), None, c_int(0)) else:
         _ = lib.drain_errors()
         return SSL_TLSEXT_ERR_NOACK
@@ -517,8 +517,8 @@ def _ticket_key_evp_cb(
     guard case .some(tsnap) = ex_ptr[].ticket_snapshot else:
         return c_int(-1)
     return handle_ticket_key_evp_cb(
-        ex_ptr[].lib_ptr.as_imm()[],
-        tsnap.as_imm()[],
+        ex_ptr[].lib_ptr[],
+        tsnap[],
         key_name,
         iv,
         cipher_ctx,
@@ -803,13 +803,14 @@ def _free_ex_data(ptr: MutPointer[SslCtxExData, MutUntrackedOrigin]):
 
 def _build_single_server_ctx(
     ref lib: OpenSslLib,
-    lib_ptr: MutPointer[OpenSslLib, MutUntrackedOrigin],
+    lib_ptr: ImmPointer[OpenSslLib, ImmUntrackedOrigin],
     cert: CertKeyPair,
     alpn_protocols: List[String],
+    alpn_required: Bool,
     ocsp_response: Optional[OcspResponse],
     cfg: TlsServerConfig,
     ticket_snapshot: Optional[
-        MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+        ImmPointer[TicketKeySnapshot, ImmUntrackedOrigin]
     ],
 ) raises TlsError -> Tuple[
     Opaque, MutPointer[SslCtxExData, MutUntrackedOrigin]
@@ -871,7 +872,7 @@ def _build_single_server_ctx(
             SslCtxExData(
                 lib_ptr,
                 alpn_wire^,
-                cfg.tls_config.alpn_required,
+                alpn_required,
                 ocsp_bytes^,
                 cfg.tls_config.keylog_cb,
                 ticket_snapshot,
@@ -935,6 +936,7 @@ struct SniTableSnapshot(Deinitable, Movable):
         MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
     ]
     var strict_sni: Bool
+    var alpn_required: Bool
     var bio_buf_size: Int
     var ignore_unexpected_eof: Bool
     var wait_for_peer_close_notify: Bool
@@ -956,6 +958,7 @@ struct SniTableSnapshot(Deinitable, Movable):
         bio_buf_size: Int = TlsConfig.DEFAULT_BIO_BUF_SIZE,
         ignore_unexpected_eof: Bool = False,
         wait_for_peer_close_notify: Bool = False,
+        alpn_required: Bool = False,
     ):
         self._backend = backend^
         self.default_ctx = default_ctx
@@ -967,6 +970,7 @@ struct SniTableSnapshot(Deinitable, Movable):
         self.all_ex_data = all_ex_data^
         self.ticket_snapshot = ticket_snapshot
         self.strict_sni = strict_sni
+        self.alpn_required = alpn_required
         self.bio_buf_size = bio_buf_size
         self.ignore_unexpected_eof = ignore_unexpected_eof
         self.wait_for_peer_close_notify = wait_for_peer_close_notify
@@ -995,13 +999,14 @@ struct SniTableSnapshot(Deinitable, Movable):
         ref lib = backend.lib()
         _ensure_callback_abi(lib)
         var lib_ptr = (
-            Pointer(to=lib)
-            .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=lib).as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
         )
 
         var ticket_snap_ptr: Optional[
             MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+        ] = None
+        var ticket_snap_imm: Optional[
+            ImmPointer[TicketKeySnapshot, ImmUntrackedOrigin]
         ] = None
         if config.enable_tickets:
             if case .some(ref ring) = ticket_ring:
@@ -1009,6 +1014,7 @@ struct SniTableSnapshot(Deinitable, Movable):
                 var p = mem^.into_thin().unsafe_leak()
                 p.unsafe_write(ring.snapshot())
                 ticket_snap_ptr = Optional(p)
+                ticket_snap_imm = Optional(p.as_imm())
 
         var all_ctxs = List[Opaque]()
         var all_ex_data = List[MutPointer[SslCtxExData, MutUntrackedOrigin]]()
@@ -1023,9 +1029,10 @@ struct SniTableSnapshot(Deinitable, Movable):
                 lib_ptr,
                 config.cert,
                 config.tls_config.alpn_protocols,
+                config.tls_config.alpn_required,
                 config.ocsp_response,
                 config,
-                ticket_snap_ptr,
+                ticket_snap_imm,
             )
             var default_ctx = def_pair[0]
             all_ctxs.append(default_ctx)
@@ -1039,6 +1046,9 @@ struct SniTableSnapshot(Deinitable, Movable):
                 var alpn = (
                     entry.alpn_protocols.value().copy() if entry.alpn_protocols else config.tls_config.alpn_protocols.copy()
                 )
+                var entry_alpn_req = entry.alpn_required.or_else(
+                    config.tls_config.alpn_required
+                )
                 var ocsp = (
                     entry.ocsp_response.copy() if entry.ocsp_response else config.ocsp_response.copy()
                 )
@@ -1047,9 +1057,10 @@ struct SniTableSnapshot(Deinitable, Movable):
                     lib_ptr,
                     entry.cert,
                     alpn,
+                    entry_alpn_req,
                     ocsp,
                     config,
-                    ticket_snap_ptr,
+                    ticket_snap_imm,
                 )
                 var ectx = pair[0]
                 all_ctxs.append(ectx)
@@ -1078,6 +1089,7 @@ struct SniTableSnapshot(Deinitable, Movable):
                 config.tls_config.bio_buf_size,
                 config.tls_config.ignore_unexpected_eof,
                 config.tls_config.wait_for_peer_close_notify,
+                config.tls_config.alpn_required,
             )
         except err:
             for i in range(len(all_ctxs)):
@@ -1237,6 +1249,10 @@ struct AcceptorSnapshotGuard(Copyable, Deinitable, Movable, Send):
     @inline(.always)
     def wait_for_peer_close_notify(self) -> Bool:
         return self._box[].snapshot.wait_for_peer_close_notify
+
+    @inline(.always)
+    def alpn_required(self) -> Bool:
+        return self._box[].snapshot.alpn_required
 
 
 struct ServerSnapshotController(Deinitable, not Movable, Sync):
@@ -1459,9 +1475,7 @@ struct ClientSslCtxOwner(Deinitable, not Movable, Sync):
         ref lib = backend.lib()
         _ensure_callback_abi(lib)
         var lib_ptr = (
-            Pointer(to=lib)
-            .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=lib).as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
         )
 
         guard case .some(meth) = lib.tls_client_method() else:

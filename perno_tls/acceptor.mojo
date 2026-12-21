@@ -16,7 +16,7 @@ from perno_tls._compat import forget_deinit
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.config import TlsServerConfig
 from perno_tls.context import ServerSnapshotController
-from perno_tls.error import TlsError
+from perno_tls.error import TlsError, TlsErrorContext
 from perno_tls.session import TlsSession
 from perno_tls.stream import TlsStream, _abort_underlying_stream
 from perno_tls.tickets import TicketKey
@@ -147,23 +147,31 @@ struct TlsAcceptor(Copyable, Deinitable, Movable, Send, Sync):
         self.rotate_ticket_keys(next_key^)
 
     def accept[
-        S: AsyncRead & AsyncWrite & Movable, I: Io
+        S: AsyncRead & AsyncWrite & Movable,
+        I: Io,
     ](
         self,
         mut io: I,
         var stream: S,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
+        err_ctx: Optional[
+            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+        ] = None,
     ) raises TlsError -> TlsStream[S]:
         """Performs the server-side TLS handshake over `stream`.
 
         Guarantees `stream` is closed/aborted before raising if the handshake
         fails, times out, or is canceled via `stop_token` (zero leaked FDs).
+        When `err_ctx` is provided, populates structured OpenSSL / X.509
+        diagnostics on the error path before aborting the session (zero
+        allocation on the happy path).
         """
         var snap_guard = self._box[].controller.acquire()
         var bio_sz = snap_guard.bio_buf_size()
         var ig_eof = snap_guard.ignore_unexpected_eof()
         var wait_cn = snap_guard.wait_for_peer_close_notify()
+        var alpn_req = snap_guard.alpn_required()
         var session: TlsSession
         try:
             session = TlsSession.new_server(
@@ -172,8 +180,11 @@ struct TlsAcceptor(Copyable, Deinitable, Movable, Send, Sync):
                 bio_buf_size=bio_sz,
                 ignore_unexpected_eof=ig_eof,
                 wait_for_peer_close_notify=wait_cn,
+                alpn_required=alpn_req,
             )
         except err:
+            if case .some(ctx_ptr) = err_ctx:
+                ctx_ptr[] = self.backend().error_context(err, "tls_accept")
             _abort_underlying_stream(stream^, io)
             raise err
 
@@ -182,5 +193,34 @@ struct TlsAcceptor(Copyable, Deinitable, Movable, Send, Sync):
             tls.handshake_with(io, timeout, stop_token)
             return tls^
         except err:
+            if case .some(ctx_ptr) = err_ctx:
+                var captured = tls.last_error_context("tls_handshake")
+                if captured.err == TlsError.OK:
+                    captured = self.backend().error_context(
+                        err, "tls_handshake"
+                    )
+                ctx_ptr[] = captured^
             tls^.abort(io)
             raise err
+
+    def accept[
+        S: AsyncRead & AsyncWrite & Movable,
+        I: Io,
+    ](
+        self,
+        mut io: I,
+        var stream: S,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+        *,
+        err_ctx: MutPointer[TlsErrorContext, _],
+    ) raises TlsError -> TlsStream[S]:
+        """Ergonomic overload accepting a tracked `Pointer(to=ctx)` for `err_ctx`.
+        """
+        return self.accept(
+            io,
+            stream^,
+            timeout,
+            stop_token,
+            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+        )

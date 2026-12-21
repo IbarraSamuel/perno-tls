@@ -44,5 +44,10 @@ from perno_tls.session_cache import (
     format_alpn_csv,
     make_session_cache_key,
 )
-from perno_tls.stream import TlsReadHalfHandle, TlsWriteHalfHandle
+from perno_tls.stream import (
+    AsyncReadWith,
+    AsyncWriteWith,
+    TlsReadHalfHandle,
+    TlsWriteHalfHandle,
+)
 from perno_tls.tickets import TicketKey, TicketKeyRing, TicketKeySnapshot
