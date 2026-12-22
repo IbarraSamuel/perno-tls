@@ -10,7 +10,15 @@ Exercises 120+ full lifecycle cycles (after warmup) with deterministic teardown:
 
 from std.atomic import Atomic
 from std.collections import Array, List
-from std.memory import ArcPointer, MutOpaquePointer, MutPointer, Pointer
+from std.memory import (
+    ArcPointer,
+    Layout,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+    alloc,
+    dealloc,
+)
 from std.testing import TestSuite, assert_equal, assert_true
 from std.time import sleep
 
@@ -1472,6 +1480,135 @@ def test_multithread_tsan_sharded_tcp_listener_reload_and_stats() raises:
         )
     )
     _ = app^
+    _ = backend^
+
+
+def test_init_in_place_lifecycle_churn() raises:
+    """P3-2 ASan/LSan/TSan lifecycle churn for `ServerSnapshotController.init_in_place`,
+    `ClientSslCtxOwner.init_in_place`, and `ClientSslCtxGuard.build` (success & error paths).
+    """
+    var backend = OpenSsl3Backend()
+    var pair_a = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var pair_b = CertKeyPair.from_pem_bytes(
+        ALT_CERT_PEM.as_bytes(),
+        ALT_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var roots = RootCertStore.empty(Optional(backend.copy()))
+    _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+
+    for i in range(40):
+        # ServerSnapshotController.init_in_place error + success + reload + teardown
+        var s_alloc = alloc(Layout[ServerSnapshotController].single())
+        var s_ptr = s_alloc.unsafe_ptr()
+        var s_init = False
+        try:
+            if i % 4 == 0:
+                var failed = False
+                try:
+                    ServerSnapshotController.init_in_place(
+                        s_ptr,
+                        backend.copy(),
+                        TlsServerConfig(
+                            pair_a.copy(),
+                            tls_config=TlsConfig(bio_buf_size=512),
+                        ),
+                    )
+                except err:
+                    assert_equal(err, TlsError.INVALID_CONFIG)
+                    failed = True
+                assert_true(failed)
+            ServerSnapshotController.init_in_place(
+                s_ptr,
+                backend.copy(),
+                TlsServerConfig(
+                    pair_a.copy(),
+                    enable_tickets=True,
+                    tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+                ),
+            )
+            s_init = True
+            var snap = s_ptr[].acquire()
+            if i % 2 == 0:
+                s_ptr[].reload(
+                    TlsServerConfig(
+                        pair_b.copy(),
+                        enable_tickets=True,
+                        tls_config=TlsConfig(
+                            preset=TlsProtocolPreset.TLS_1_3_ONLY
+                        ),
+                    )
+                )
+                assert_equal(s_ptr[].reload_count(), UInt64(1))
+            _ = snap^
+        finally:
+            if s_init:
+                s_ptr.unsafe_deinit_pointee()
+            dealloc(s_alloc^)
+
+        # ClientSslCtxOwner.init_in_place error + success + teardown
+        var c_alloc = alloc(Layout[ClientSslCtxOwner].single())
+        var c_ptr = c_alloc.unsafe_ptr()
+        var c_init = False
+        try:
+            if i % 4 == 0:
+                var c_failed = False
+                try:
+                    var empty_rs = RootCertStore.empty(Optional(backend.copy()))
+                    ClientSslCtxOwner.init_in_place(
+                        c_ptr,
+                        backend,
+                        TlsClientConfig(root_store=Optional(empty_rs^)),
+                    )
+                except err:
+                    assert_equal(err, TlsError.TRUST_STORE_EMPTY)
+                    c_failed = True
+                assert_true(c_failed)
+            ClientSslCtxOwner.init_in_place(
+                c_ptr,
+                backend,
+                TlsClientConfig(
+                    root_store=Optional(roots.copy()),
+                    tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+                ),
+            )
+            c_init = True
+        finally:
+            if c_init:
+                c_ptr.unsafe_deinit_pointee()
+            dealloc(c_alloc^)
+
+        # ClientSslCtxGuard.build error + success
+        if i % 4 == 0:
+            var g_failed = False
+            try:
+                var empty_rs2 = RootCertStore.empty(Optional(backend.copy()))
+                _ = ClientSslCtxGuard.build(
+                    backend,
+                    TlsClientConfig(root_store=Optional(empty_rs2^)),
+                )
+            except err:
+                assert_equal(err, TlsError.TRUST_STORE_EMPTY)
+                g_failed = True
+            assert_true(g_failed)
+        var cg = ClientSslCtxGuard.build(
+            backend,
+            TlsClientConfig(
+                root_store=Optional(roots.copy()),
+                tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+            ),
+        )
+        var cg_copy = cg.copy()
+        _ = cg_copy^
+        _ = cg^
+
+    _ = roots^
+    _ = pair_b^
+    _ = pair_a^
     _ = backend^
 
 

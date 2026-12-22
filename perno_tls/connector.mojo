@@ -14,7 +14,6 @@ from perno import Duration, IoError, SockAddr, StopToken, TcpStream
 from perno.spi import AsyncRead, AsyncWrite, Io, Send, Sync
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.config import SessionCacheMode, TlsClientConfig
-from perno_tls.context import ClientSslCtxOwner
 from perno_tls.error import TlsError, TlsErrorContext
 from perno_tls.session import (
     ClientSslCtxGuard,
@@ -89,8 +88,9 @@ def _alloc_connector_box(
     var stats: Optional[TlsStatsCollector] = None,
 ) raises TlsError -> MutPointer[_ConnectorBox, MutUnsafeUntrackedOrigin]:
     config.validate()
-    var owner = ClientSslCtxOwner.build(backend, config, session_cache.copy())
-    var ctx_guard = ClientSslCtxGuard(owner^)
+    var ctx_guard = ClientSslCtxGuard.build(
+        backend, config, session_cache.copy()
+    )
     var alpn_csv = format_alpn_csv(config.tls_config.alpn_protocols)
     var eff_stats = stats^
     if not eff_stats and config.tls_config.enable_stats:

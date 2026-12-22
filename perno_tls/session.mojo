@@ -20,11 +20,15 @@ from std.memory import (
 )
 
 from perno.spi import Io, Send, WallClock
-from perno_tls._compat import forget_deinit
 from perno_tls.backend.`trait` import BioHandle, SslCtxHandle, SslHandle
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.certs import OcspResponse
-from perno_tls.config import TlsConfig, TlsVerifyMode, TlsVersion
+from perno_tls.config import (
+    TlsClientConfig,
+    TlsConfig,
+    TlsVerifyMode,
+    TlsVersion,
+)
 from perno_tls.context import (
     AcceptorSnapshotGuard,
     ClientSslCtxOwner,
@@ -604,16 +608,34 @@ def _alloc_client_ctx_box(
         return Atomic[UInt64](UInt64(1))
 
     Pointer(to=ptr[].refs).unsafe_write(init_with=_init_refs)
-    var o_ptr = Pointer(to=ptr[].owner)
-    Pointer(to=o_ptr[]._backend).unsafe_write(
-        Pointer(to=built._backend).unsafe_take_pointee()
-    )
-    o_ptr[].ctx = built.ctx
-    o_ptr[]._ex_data = built._ex_data
-    Pointer(to=o_ptr[]._session_cache).unsafe_write(
-        Pointer(to=built._session_cache).unsafe_take_pointee()
-    )
-    forget_deinit(built^)
+    ClientSslCtxOwner.init_in_place(Pointer(to=ptr[].owner), built^)
+    return ptr
+
+
+def _alloc_client_ctx_box_in_place(
+    backend: OpenSsl3Backend,
+    config: TlsClientConfig,
+    var session_cache: Optional[SessionCache] = None,
+) raises TlsError -> MutPointer[ClientSslCtxBox, MutUnsafeUntrackedOrigin]:
+    var layout = Layout[ClientSslCtxBox].single()
+    var mem = alloc(layout)
+    var ptr = mem^.into_thin().unsafe_leak()
+    try:
+        ClientSslCtxOwner.init_in_place(
+            Pointer(to=ptr[].owner), backend, config, session_cache^
+        )
+    except err:
+        dealloc(
+            ThinAllocation[ClientSslCtxBox](
+                unsafe_owned_ptr=ptr
+            ).unsafe_with_layout(layout)
+        )
+        raise err
+
+    def _init_refs() -> Atomic[UInt64]:
+        return Atomic[UInt64](UInt64(1))
+
+    Pointer(to=ptr[].refs).unsafe_write(init_with=_init_refs)
     return ptr
 
 
@@ -639,6 +661,26 @@ struct ClientSslCtxGuard(Copyable, Deinitable, Movable, Send):
     @inline(.always)
     def __init__(out self, var owner: ClientSslCtxOwner):
         self._box = _alloc_client_ctx_box(owner^)
+
+    @inline(.always)
+    def __init__(
+        out self,
+        *,
+        box: MutPointer[ClientSslCtxBox, MutUnsafeUntrackedOrigin],
+    ):
+        self._box = box
+
+    @staticmethod
+    def build(
+        backend: OpenSsl3Backend,
+        config: TlsClientConfig,
+        var session_cache: Optional[SessionCache] = None,
+    ) raises TlsError -> Self:
+        """Builds a refcounted `ClientSslCtxGuard` initializing `ClientSslCtxOwner` directly in-place.
+        """
+        return Self(
+            box=_alloc_client_ctx_box_in_place(backend, config, session_cache^)
+        )
 
     @inline(.always)
     def __init__(out self, *, copy: Self):

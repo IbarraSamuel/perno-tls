@@ -38,6 +38,9 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
   - Linux: `libcrypto.so.3`, `libssl.so.3`
   - Resolution order per library: `$CONDA_PREFIX/lib/<soname>` → `<exe_dir>/../lib/<soname>` → bare `<soname>`.
   - Unversioned `libssl.dylib` / `libssl.so` are **never** loaded, guaranteeing Apple LibreSSL and OpenSSL 1.1.x are rejected at startup (`OPENSSL_version_major() != 3` raises `TlsError.BACKEND_UNAVAILABLE`).
+- **Dynamic linker symbol visibility (`RTLD.GLOBAL` for `libcrypto.3`)**: `OpenSslLib.__init__` ([`perno_tls/ffi/openssl3.mojo`](../perno_tls/ffi/openssl3.mojo)) loads `libcrypto.3` with `RTLD.NOW | RTLD.GLOBAL` before loading `libssl.3` with `RTLD.NOW | RTLD.LOCAL`:
+  - **Why:** Exposing `libcrypto.3` globally ensures `libssl.3` resolves its `libcrypto` symbols against the exact same OpenSSL 3.x `libcrypto` instance loaded by `perno-tls`, preventing split-library state mismatches when OpenSSL is loaded from `$CONDA_PREFIX/lib` or `<exe_dir>/../lib`.
+  - **Linux & mixed C-extension (`uv` / Python) deployments:** On Linux (and any process loading additional native shared libraries), `RTLD.GLOBAL` publishes `libcrypto.3` symbols into the process-wide dynamic linker namespace. Subsequent C extensions or Python wheels loaded into the same process (e.g., under `uv` or embedded Python interop) will resolve `libcrypto` symbols against this OpenSSL 3.x instance, and conversely an earlier `RTLD.GLOBAL` load of an incompatible OpenSSL 1.1 / LibreSSL / OpenSSL 4.x `libcrypto` can interpose symbols. Keep the entire process aligned on a single OpenSSL `>=3.0,<4` installation (automatic inside a `pixi` environment).
 
 > **Host Note:** On macOS systems with Homebrew OpenSSL 4.x or Apple LibreSSL on `PATH`, always run inside `pixi run` (or ensure `$CONDA_PREFIX/lib` contains OpenSSL 3.x) so both `perno-tls` and the `openssl` CLI resolve `openssl >=3.0,<4`.
 

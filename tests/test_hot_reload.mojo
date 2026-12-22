@@ -3,7 +3,14 @@
 from std.atomic import Atomic
 from std.collections import Array
 from std.ffi import c_int
-from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.memory import (
+    Layout,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+    alloc,
+    dealloc,
+)
 from std.testing import (
     TestSuite,
     assert_equal,
@@ -27,6 +34,8 @@ from perno_tls.certs import (
     StaticCertResolver,
 )
 from perno_tls.config import (
+    SessionCacheConfig,
+    SessionCacheMode,
     TlsClientConfig,
     TlsConfig,
     TlsProtocolPreset,
@@ -40,11 +49,13 @@ from perno_tls.context import (
     SniTableSnapshot,
     configure_peer_verification,
 )
+from perno_tls.error import TlsError
 from perno_tls.ffi.openssl3 import (
     BytePtr,
     Opaque,
     OpenSslLib,
 )
+from perno_tls.session import ClientSslCtxGuard
 from perno_tls.session_cache import SessionCache, make_session_cache_key
 from perno_tls.tickets import TicketKey, TicketKeyRing
 from tests.support.test_certs import (
@@ -860,6 +871,208 @@ def test_tls_reload_handle_wait_free_counters() raises:
     _ = acc^
     _ = pair_b^
     _ = pair_a^
+    _ = backend^
+
+
+def test_server_snapshot_controller_and_client_ctx_init_in_place() raises:
+    """P3-2: verifies `init_in_place` on `ServerSnapshotController` and `ClientSslCtxOwner`
+    (happy paths, error-path non-initialization, `ClientSslCtxGuard.build`, and reload/handshake).
+    """
+    var backend = OpenSsl3Backend()
+    var default_pair = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var wild_pair = CertKeyPair.from_pem_bytes(
+        wildcard_chain_pem().as_bytes(),
+        WILDCARD_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var alt_pair = CertKeyPair.from_pem_bytes(
+        ALT_CERT_PEM.as_bytes(),
+        ALT_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var ca_store = RootCertStore.empty(Optional(backend.copy()))
+    _ = ca_store.add_pem_bytes(CA_CERT_PEM.as_bytes())
+
+    # 1. ServerSnapshotController.init_in_place: error path leaves memory uninitialized cleanly
+    var s_alloc = alloc(Layout[ServerSnapshotController].single())
+    var s_ptr = s_alloc.unsafe_ptr()
+    var s_init = False
+    try:
+        var bad_srv_raised = False
+        try:
+            ServerSnapshotController.init_in_place(
+                s_ptr,
+                backend.copy(),
+                TlsServerConfig(
+                    default_pair.copy(),
+                    tls_config=TlsConfig(bio_buf_size=1024),
+                ),
+            )
+        except err:
+            assert_equal(err, TlsError.INVALID_CONFIG)
+            bad_srv_raised = True
+        assert_true(bad_srv_raised)
+
+        # 2. ServerSnapshotController.init_in_place: valid construction directly in-place
+        var entries = List[SniEntry]()
+        entries.append(SniEntry("*.example.com", wild_pair.copy()))
+        ServerSnapshotController.init_in_place(
+            s_ptr,
+            backend.copy(),
+            TlsServerConfig(
+                default_pair.copy(),
+                sni_entries=entries^,
+                enable_tickets=True,
+                tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+            ),
+        )
+        s_init = True
+        assert_equal(s_ptr[].reload_count(), UInt64(0))
+        assert_equal(s_ptr[].ticket_rotation_count(), UInt64(0))
+        assert_equal(s_ptr[].ticket_ring_total_keys(), 1)
+
+        # 3. ClientSslCtxOwner.init_in_place: error path leaves memory uninitialized cleanly
+        var c_alloc = alloc(Layout[ClientSslCtxOwner].single())
+        var c_ptr = c_alloc.unsafe_ptr()
+        var c_init = False
+        try:
+            var bad_cli_raised = False
+            try:
+                var empty_roots = RootCertStore.empty(Optional(backend.copy()))
+                ClientSslCtxOwner.init_in_place(
+                    c_ptr,
+                    backend,
+                    TlsClientConfig(root_store=Optional(empty_roots^)),
+                )
+            except err:
+                assert_equal(err, TlsError.TRUST_STORE_EMPTY)
+                bad_cli_raised = True
+            assert_true(bad_cli_raised)
+
+            # 4. ClientSslCtxOwner.init_in_place: valid construction + TLS 1.3 handshake & resumption
+            var cache = SessionCache(
+                backend,
+                SessionCacheConfig(max_entries=8, mode=SessionCacheMode.SHARED),
+            )
+            var cli_cfg = TlsClientConfig(
+                root_store=Optional(ca_store.copy()),
+                tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+            )
+            ClientSslCtxOwner.init_in_place(
+                c_ptr, backend, cli_cfg, Optional(cache.copy())
+            )
+            c_init = True
+
+            var now_ns = UInt64(1_000_000_000)
+            var g1 = s_ptr[].acquire()
+            var r1 = _handshake_with_cache(
+                backend,
+                g1.default_ssl_ctx(),
+                c_ptr[].ctx,
+                cache,
+                "sub.example.com",
+                now_ns,
+            )
+            assert_true(r1[0])
+            assert_false(r1[1])
+            var r2 = _handshake_with_cache(
+                backend,
+                g1.default_ssl_ctx(),
+                c_ptr[].ctx,
+                cache,
+                "sub.example.com",
+                now_ns + UInt64(1_000_000),
+            )
+            assert_true(r2[0])
+            assert_true(r2[1])
+            _ = g1^
+
+            # Reload and rotate tickets on in-place initialized controller
+            var entries2 = List[SniEntry]()
+            entries2.append(SniEntry("api.perno.test", alt_pair.copy()))
+            s_ptr[].reload(
+                TlsServerConfig(
+                    default_pair.copy(),
+                    sni_entries=entries2^,
+                    enable_tickets=True,
+                    tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
+                )
+            )
+            s_ptr[].rotate_ticket_keys(TicketKey.generate(backend))
+            assert_equal(s_ptr[].reload_count(), UInt64(1))
+            assert_equal(s_ptr[].ticket_rotation_count(), UInt64(1))
+            assert_equal(s_ptr[].ticket_ring_total_keys(), 2)
+
+            # 5. ClientSslCtxGuard.build (in-place) error path + valid handshake against reloaded controller
+            var bad_guard_raised = False
+            try:
+                var empty_roots2 = RootCertStore.empty(Optional(backend.copy()))
+                _ = ClientSslCtxGuard.build(
+                    backend, TlsClientConfig(root_store=Optional(empty_roots2^))
+                )
+            except err:
+                assert_equal(err, TlsError.TRUST_STORE_EMPTY)
+                bad_guard_raised = True
+            assert_true(bad_guard_raised)
+
+            var guard_built = ClientSslCtxGuard.build(
+                backend, cli_cfg, Optional(cache.copy())
+            )
+            var g2 = s_ptr[].acquire()
+            var r3 = _handshake_with_cache(
+                backend,
+                g2.default_ssl_ctx(),
+                guard_built.ssl_ctx(),
+                cache,
+                "api.perno.test",
+                now_ns + UInt64(2_000_000),
+            )
+            assert_true(r3[0])
+            _ = g2^
+            _ = guard_built^
+
+            # 6. ClientSslCtxOwner.init_in_place(ptr, existing^) overload
+            var c2_alloc = alloc(Layout[ClientSslCtxOwner].single())
+            var c2_ptr = c2_alloc.unsafe_ptr()
+            var c2_init = False
+            try:
+                var built_owner = ClientSslCtxOwner.build(backend, cli_cfg)
+                ClientSslCtxOwner.init_in_place(c2_ptr, built_owner^)
+                c2_init = True
+                var g3 = s_ptr[].acquire()
+                var r4 = _handshake_with_cache(
+                    backend,
+                    g3.default_ssl_ctx(),
+                    c2_ptr[].ctx,
+                    cache,
+                    "localhost",
+                    now_ns + UInt64(3_000_000),
+                )
+                assert_true(r4[0])
+                _ = g3^
+            finally:
+                if c2_init:
+                    c2_ptr.unsafe_deinit_pointee()
+                dealloc(c2_alloc^)
+
+            _ = cache^
+        finally:
+            if c_init:
+                c_ptr.unsafe_deinit_pointee()
+            dealloc(c_alloc^)
+    finally:
+        if s_init:
+            s_ptr.unsafe_deinit_pointee()
+        dealloc(s_alloc^)
+
+    _ = ca_store^
+    _ = alt_pair^
+    _ = wild_pair^
+    _ = default_pair^
     _ = backend^
 
 

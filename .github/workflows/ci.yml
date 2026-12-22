@@ -616,6 +616,7 @@ jobs:
           EOF
 
           cp tests/test_mojoc_consumer.mojo "$CONSUMER_DIR/main.mojo"
+          cp examples/_demo_certs.mojo "$CONSUMER_DIR/_demo_certs.mojo"
 
           cd "$CONSUMER_DIR"
           pixi install

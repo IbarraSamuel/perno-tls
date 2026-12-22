@@ -11,8 +11,7 @@ from std.memory import (
 )
 
 from perno import Duration, StopToken
-from perno.spi import AsyncRead, AsyncWrite, Io, Send, SpinLock, Sync
-from perno_tls._compat import forget_deinit
+from perno.spi import AsyncRead, AsyncWrite, Io, Send, Sync
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.config import TlsServerConfig
 from perno_tls.context import ServerSnapshotController
@@ -33,52 +32,31 @@ def _alloc_acceptor_box(
     var backend: OpenSsl3Backend,
     var config: TlsServerConfig,
 ) raises TlsError -> MutPointer[_AcceptorBox, MutUnsafeUntrackedOrigin]:
-    var stats_opt: Optional[TlsStatsCollector] = None
-    if config.tls_config.enable_stats:
-        stats_opt = Optional(TlsStatsCollector())
-    var built = ServerSnapshotController(backend^, config^)
-
+    var enable_stats = config.tls_config.enable_stats
     var layout = Layout[_AcceptorBox].single()
     var mem = alloc(layout)
     var ptr = mem^.into_thin().unsafe_leak()
-
-    var cur_addr = built._current.load[ordering=.relaxed]()
-    var key_cnt = built._ticket_key_count.load[ordering=.relaxed]()
+    try:
+        ServerSnapshotController.init_in_place(
+            Pointer(to=ptr[].controller), backend^, config^
+        )
+    except err:
+        dealloc(
+            ThinAllocation[_AcceptorBox](
+                unsafe_owned_ptr=ptr
+            ).unsafe_with_layout(layout)
+        )
+        raise err
 
     def _init_one() -> Atomic[UInt64]:
         return Atomic[UInt64](UInt64(1))
 
-    def _init_cur() {imm cur_addr} -> Atomic[UInt64]:
-        return Atomic[UInt64](cur_addr)
-
-    def _init_key_cnt() {imm key_cnt} -> Atomic[UInt64]:
-        return Atomic[UInt64](key_cnt)
-
-    def _init_zero() -> Atomic[UInt64]:
-        return Atomic[UInt64](UInt64(0))
-
-    def _init_lock() -> SpinLock:
-        return SpinLock()
+    var stats_opt: Optional[TlsStatsCollector] = None
+    if enable_stats:
+        stats_opt = Optional(TlsStatsCollector())
 
     Pointer(to=ptr[].refs).unsafe_write(init_with=_init_one)
-    var ctrl = Pointer(to=ptr[].controller)
-    Pointer(to=ctrl[]._backend).unsafe_write(
-        Pointer(to=built._backend).unsafe_take_pointee()
-    )
-    Pointer(to=ctrl[]._config).unsafe_write(
-        Pointer(to=built._config).unsafe_take_pointee()
-    )
-    Pointer(to=ctrl[]._ticket_ring).unsafe_write(
-        Pointer(to=built._ticket_ring).unsafe_take_pointee()
-    )
-    Pointer(to=ctrl[]._current).unsafe_write(init_with=_init_cur)
-    Pointer(to=ctrl[]._acquiring).unsafe_write(init_with=_init_zero)
-    Pointer(to=ctrl[]._reload_lock).unsafe_write(init_with=_init_lock)
-    Pointer(to=ctrl[]._config_gen).unsafe_write(init_with=_init_zero)
-    Pointer(to=ctrl[]._ticket_gen).unsafe_write(init_with=_init_zero)
-    Pointer(to=ctrl[]._ticket_key_count).unsafe_write(init_with=_init_key_cnt)
     Pointer(to=ptr[].stats).unsafe_write(stats_opt^)
-    forget_deinit(built^)
     return ptr
 
 

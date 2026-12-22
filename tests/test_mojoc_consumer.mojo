@@ -57,56 +57,11 @@ from perno_tls.experimental import TlsRuntimeStats, probe_openssl_version_info
 from perno_tls.spi import OpenSsl3Backend, SessionCache, TicketKeyRing
 
 
-comptime _CA_PEM: StaticString = """-----BEGIN CERTIFICATE-----
-MIIBjjCCATOgAwIBAgICA+kwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSUGVybm8g
-VGVzdCBSb290IENBMB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAwMFowHTEb
-MBkGA1UEAwwSUGVybm8gVGVzdCBSb290IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0D
-AQcDQgAEmN/n03q/e50yAAvWdWwYmONPvS6PI3oQ8bmVwOUeMsjStcPJuU6TxYib
-m5Tv7XOD5KVOBcXhVZmJW4pCigA9F6NjMGEwHQYDVR0OBBYEFLKWTilI2zCeh+4v
-KC8cx97lOMCfMB8GA1UdIwQYMBaAFLKWTilI2zCeh+4vKC8cx97lOMCfMA8GA1Ud
-EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgGGMAoGCCqGSM49BAMCA0kAMEYCIQC/
-kiQpReUby/DLqaSns9ifE89VrJKd3xFSWMcJlRFrPgIhAJylSqV0p+7Nyvt4PiKI
-ZJ8iOwDs6Tx+9gpBXO+dbBOJ
------END CERTIFICATE-----
-"""
-
-comptime _INTERM_PEM: StaticString = """-----BEGIN CERTIFICATE-----
-MIIBmTCCAT6gAwIBAgICB9EwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSUGVybm8g
-VGVzdCBSb290IENBMB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAwMFowJTEj
-MCEGA1UEAwwaUGVybm8gVGVzdCBJbnRlcm1lZGlhdGUgQ0EwWTATBgcqhkjOPQIB
-BggqhkjOPQMBBwNCAARPD3fdkt8A8AdR0EswAa9PCJAU/zecnBauhS78DTZkIsT8
-kiZkaPt3WCcehNtlnprryszaPMiqATcjsUKAwFy+o2YwZDAdBgNVHQ4EFgQUbkDv
-+Yuy3AjpLP4cD+Tyw9tp8q0wHwYDVR0jBBgwFoAUspZOKUjbMJ6H7i8oLxzH3uU4
-wJ8wEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAYYwCgYIKoZIzj0E
-AwIDSQAwRgIhALeWkuOM3Pldp481QeK71QHMRoubNqi18YdqkbRJP0PVAiEA0y3w
-zT81Zn5s5IyYcGM4d9TnUiSiLdcwxbtJFUS+e3Q=
------END CERTIFICATE-----
-"""
-
-comptime _LEAF_PEM: StaticString = """-----BEGIN CERTIFICATE-----
-MIIB2DCCAX6gAwIBAgICC7kwCgYIKoZIzj0EAwIwJTEjMCEGA1UEAwwaUGVybm8g
-VGVzdCBJbnRlcm1lZGlhdGUgQ0EwHhcNMjAwMTAxMDAwMDAwWhcNNDAwMTAxMDAw
-MDAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMB
-BwNCAASTECC7JUfypoua6ONKpbEiE2PodTQdnL9TI3IpC8ImOVyGh3JeKCwpfudf
-BtshAzX1QJeGzqY5Bd8K7ehbq5l6o4GuMIGrMB0GA1UdDgQWBBQ963qI0o4MpTFU
-8mHiaw/WGnuRKDAfBgNVHSMEGDAWgBRuQO/5i7LcCOks/hwP5PLD22nyrTAJBgNV
-HRMEAjAAMA4GA1UdDwEB/wQEAwIFoDATBgNVHSUEDDAKBggrBgEFBQcDATA5BgNV
-HREEMjAwgglsb2NhbGhvc3SCC2V4YW1wbGUuY29thwR/AAABhxAAAAAAAAAAAAAA
-AAAAAAABMAoGCCqGSM49BAMCA0gAMEUCIHKUyA8fYakRPTDuwr6LmQlO70I3Xkdk
-BMwtK/Xty805AiEAm7ypfbRaWj5siUBEvP9hTnSim8yUyJTvR/e7KwIaoPA=
------END CERTIFICATE-----
-"""
-
-comptime _KEY_PEM: StaticString = """-----BEGIN EC PRIVATE KEY-----
-MHcCAQEEIFNYPXwcBruEiiuQlrRmlaRsJz9/mJY3klTVWrBmb+W4oAoGCCqGSM49
-AwEHoUQDQgAEkxAguyVH8qaLmujjSqWxIhNj6HU0HZy/UyNyKQvCJjlchodyXigs
-KX7nXwbbIQM19UCXhs6mOQXfCu3oW6uZeg==
------END EC PRIVATE KEY-----
-"""
-
-
-def _server_chain() -> String:
-    return String(_LEAF_PEM) + String(_INTERM_PEM)
+from _demo_certs import (
+    DEMO_CA_CERT_PEM,
+    DEMO_SERVER_KEY_PEM,
+    demo_server_chain_pem,
+)
 
 
 def _set_sim_wall_secs(mut io: FiberIo[SimProactor], target_secs: Int64):
@@ -137,11 +92,11 @@ def test_consumer_tiers_and_openssl_probe() raises:
 def test_consumer_sim_proactor_tls_and_split() raises:
     def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
         _set_sim_wall_secs(io, Int64(1_700_000_000))
-        var chain = _server_chain()
+        var chain = demo_server_chain_pem()
         var acceptor = TlsAcceptor(
             TlsServerConfig(
                 CertKeyPair.from_pem_bytes(
-                    chain.as_bytes(), _KEY_PEM.as_bytes()
+                    chain.as_bytes(), DEMO_SERVER_KEY_PEM.as_bytes()
                 ),
                 tls_config=TlsConfig(
                     preset=TlsProtocolPreset.TLS_1_3_ONLY,
@@ -150,7 +105,7 @@ def test_consumer_sim_proactor_tls_and_split() raises:
             )
         )
         var roots = RootCertStore.empty()
-        _ = roots.add_pem_bytes(_CA_PEM.as_bytes())
+        _ = roots.add_pem_bytes(DEMO_CA_CERT_PEM.as_bytes())
         var connector = TlsConnector(
             TlsClientConfig(
                 root_store=Optional(roots^),
@@ -259,17 +214,17 @@ struct _MojocLoopbackApp(_LiveRuntimeApp):
         def _entry(
             mut io: FiberIo[P],
         ) raises {imm spy_active, imm has_non_wp, var dl_ptr} -> Bool:
-            var chain = _server_chain()
+            var chain = demo_server_chain_pem()
             var acceptor = TlsAcceptor(
                 TlsServerConfig(
                     CertKeyPair.from_pem_bytes(
-                        chain.as_bytes(), _KEY_PEM.as_bytes()
+                        chain.as_bytes(), DEMO_SERVER_KEY_PEM.as_bytes()
                     ),
                     tls_config=TlsConfig(preset=TlsProtocolPreset.TLS_1_3_ONLY),
                 )
             )
             var roots = RootCertStore.empty()
-            _ = roots.add_pem_bytes(_CA_PEM.as_bytes())
+            _ = roots.add_pem_bytes(DEMO_CA_CERT_PEM.as_bytes())
             var connector = TlsConnector(
                 TlsClientConfig(
                     root_store=Optional(roots^),

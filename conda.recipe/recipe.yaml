@@ -37,12 +37,14 @@ tests:
           - test -f "$PREFIX/lib/mojo/perno.mojoc"
           - test -f "$PREFIX/ssl/cert.pem" -o -f "$PREFIX/ssl/cacert.pem"
           - export MODULAR_HOME=$PREFIX/share/max
+          - cp examples/_demo_certs.mojo tests/_demo_certs.mojo
           - $PREFIX/bin/mojo run --Werror tests/test_mojoc_consumer.mojo
           - $PREFIX/bin/mojo build --Werror -O3 tests/test_mojoc_consumer.mojo -o test_mojoc_consumer
           - ./test_mojoc_consumer
     files:
       source:
         - tests/test_mojoc_consumer.mojo
+        - examples/_demo_certs.mojo
 
 about:
   homepage: https://github.com/IbarraSamuel/perno-tls

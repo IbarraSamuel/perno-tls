@@ -174,7 +174,7 @@ for f in tests/test_session_cache.mojo tests/test_hot_reload.mojo tests/test_tls
   rm -f /tmp/perno_tls_tsan_bin
 done
 '"""
-test-mojoc = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_tls_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno_tls.mojoc\" \"$TMP_DIR/package/perno_tls.mojoc\"; cp \"$REPO_DIR/.pixi/envs/default/lib/mojo/perno.mojoc\" \"$TMP_DIR/package/perno.mojoc\"; cp \"$REPO_DIR/tests/test_mojoc_consumer.mojo\" \"$TMP_DIR/consumer.mojo\"; cd \"$TMP_DIR\"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\" -o \"$TMP_DIR/consumer_bin\"; if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_tls_alloc_spy.dylib \"$TMP_DIR/consumer_bin\"; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_tls_alloc_spy.so \"$TMP_DIR/consumer_bin\"; fi; rm -rf \"$TMP_DIR\"'", depends-on = ["build-package", "build-alloc-spy"] }
+test-mojoc = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_tls_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno_tls.mojoc\" \"$TMP_DIR/package/perno_tls.mojoc\"; cp \"$REPO_DIR/.pixi/envs/default/lib/mojo/perno.mojoc\" \"$TMP_DIR/package/perno.mojoc\"; cp \"$REPO_DIR/tests/test_mojoc_consumer.mojo\" \"$TMP_DIR/consumer.mojo\"; cp \"$REPO_DIR/examples/_demo_certs.mojo\" \"$TMP_DIR/_demo_certs.mojo\"; cd \"$TMP_DIR\"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\" -o \"$TMP_DIR/consumer_bin\"; if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_tls_alloc_spy.dylib \"$TMP_DIR/consumer_bin\"; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_tls_alloc_spy.so \"$TMP_DIR/consumer_bin\"; fi; rm -rf \"$TMP_DIR\"'", depends-on = ["build-package", "build-alloc-spy"] }
 test-pixi-build = """sh -eu -c '
 REPO_DIR="$(pwd)"
 PIXI_BIN="${PIXI_EXE:-$(command -v pixi)}"
@@ -195,6 +195,7 @@ perno-tls = { path = "$REPO_DIR" }
 EOF
 
 cp "$REPO_DIR/tests/test_mojoc_consumer.mojo" "$TMP_DIR/main.mojo"
+cp "$REPO_DIR/examples/_demo_certs.mojo" "$TMP_DIR/_demo_certs.mojo"
 
 PATH="${PATH#$REPO_DIR/.pixi/envs/default/bin:}"
 export PATH

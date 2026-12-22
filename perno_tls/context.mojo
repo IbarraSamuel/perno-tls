@@ -19,6 +19,7 @@ from std.sys import align_of
 
 from perno import SockAddr
 from perno.spi import Send, SpinLock, Sync, cpu_relax
+from perno_tls._compat import forget_deinit
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.certs import (
     CertKeyPair,
@@ -1337,6 +1338,54 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
     var _ticket_gen: Atomic[UInt64]
     var _ticket_key_count: Atomic[UInt64]
 
+    @staticmethod
+    def init_in_place(
+        ptr: MutPointer[Self, _],
+        var backend: OpenSsl3Backend,
+        var config: TlsServerConfig,
+    ) raises TlsError:
+        """Initializes a `ServerSnapshotController` directly in uninitialized memory at `ptr`.
+
+        Validates `config`, creates the optional `TicketKeyRing`, and builds the
+        initial `SniTableSnapshot` before writing any field to `ptr`. If this
+        method raises `TlsError`, `ptr` remains uninitialized with zero leaked
+        OpenSSL resources.
+        """
+        config.validate()
+        var ring: Optional[TicketKeyRing] = None
+        var key_count: UInt64 = 0
+        if config.enable_tickets:
+            var created = TicketKeyRing(backend)
+            key_count = UInt64(created.total_keys())
+            ring = Optional(created^)
+        var snap = SniTableSnapshot.build(backend, config, ring)
+        var box = _alloc_snapshot_box(snap^)
+        var cur_addr = UInt64(Int(box))
+
+        def _init_cur() {imm cur_addr} -> Atomic[UInt64]:
+            return Atomic[UInt64](cur_addr)
+
+        def _init_key_cnt() {imm key_count} -> Atomic[UInt64]:
+            return Atomic[UInt64](key_count)
+
+        def _init_zero() -> Atomic[UInt64]:
+            return Atomic[UInt64](UInt64(0))
+
+        def _init_lock() -> SpinLock:
+            return SpinLock()
+
+        Pointer(to=ptr[]._backend).unsafe_write(backend^)
+        Pointer(to=ptr[]._config).unsafe_write(config^)
+        Pointer(to=ptr[]._ticket_ring).unsafe_write(ring^)
+        Pointer(to=ptr[]._current).unsafe_write(init_with=_init_cur)
+        Pointer(to=ptr[]._acquiring).unsafe_write(init_with=_init_zero)
+        Pointer(to=ptr[]._reload_lock).unsafe_write(init_with=_init_lock)
+        Pointer(to=ptr[]._config_gen).unsafe_write(init_with=_init_zero)
+        Pointer(to=ptr[]._ticket_gen).unsafe_write(init_with=_init_zero)
+        Pointer(to=ptr[]._ticket_key_count).unsafe_write(
+            init_with=_init_key_cnt
+        )
+
     def __init__(
         out self,
         var backend: OpenSsl3Backend,
@@ -1511,6 +1560,120 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
 # ===-----------------------------------------------------------------------===#
 
 
+def _build_client_ssl_ctx_parts(
+    backend: OpenSsl3Backend,
+    config: TlsClientConfig,
+    ref session_cache: Optional[SessionCache],
+) raises TlsError -> Tuple[
+    Opaque, MutPointer[SslCtxExData, MutUnsafeUntrackedOrigin]
+]:
+    config.validate()
+    ref lib = backend.lib()
+    _ensure_callback_abi(lib)
+    var lib_ptr = (
+        Pointer(to=lib).as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+    )
+
+    guard case .some(meth) = lib.tls_client_method() else:
+        _ = lib.drain_errors()
+        raise TlsError.BACKEND_UNAVAILABLE
+    guard case .some(ctx) = lib.ssl_ctx_new_ex(lib.libctx(), None, meth) else:
+        _ = lib.drain_errors()
+        raise TlsError.OPENSSL_ERROR
+
+    try:
+        _apply_common_ssl_ctx_policy(lib, ctx, config.tls_config, False)
+
+        if config.verify_mode == TlsVerifyMode.INSECURE_SKIP_VERIFY:
+            lib.ssl_ctx_set_verify(ctx, SSL_VERIFY_NONE, None)
+        else:
+            _configure_trust_store(lib, ctx, config.root_store)
+            lib.ssl_ctx_set_verify(ctx, SSL_VERIFY_PEER, None)
+
+        if case .some(ref ccert) = config.client_cert:
+            _apply_cert_key_pair(lib, ctx, ccert)
+
+        if config.request_ocsp_staple:
+            _ = lib.ssl_ctx_ctrl(
+                ctx,
+                SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE,
+                TLSEXT_STATUSTYPE_ocsp,
+                None,
+            )
+
+        var alpn_wire = encode_alpn_wire(config.tls_config.alpn_protocols)
+        if len(alpn_wire) > 0:
+            var ptr = (
+                alpn_wire.unsafe_ptr()
+                .as_imm()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+            )
+            var rc = lib.ssl_ctx_set_alpn_protos(
+                ctx, ptr, c_uint(len(alpn_wire))
+            )
+            if rc != 0:
+                _ = lib.drain_errors()
+                raise TlsError.INVALID_CONFIG
+
+        var cache_ptr: Optional[
+            MutPointer[SessionCacheState, MutUnsafeUntrackedOrigin]
+        ] = None
+        if case .some(ref sc) = session_cache:
+            if sc.capacity() > 0 and config.session_cache.ttl.as_ns() > 0:
+                cache_ptr = Optional(sc.state_ptr())
+                _ = lib.ssl_ctx_ctrl(
+                    ctx,
+                    SSL_CTRL_SET_SESS_CACHE_MODE,
+                    SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE,
+                    None,
+                )
+                lib.ssl_ctx_sess_set_new_cb(
+                    ctx, _fn_to_opaque(_client_new_session_cb)
+                )
+            else:
+                _ = lib.ssl_ctx_ctrl(
+                    ctx,
+                    SSL_CTRL_SET_SESS_CACHE_MODE,
+                    SSL_SESS_CACHE_OFF,
+                    None,
+                )
+        else:
+            _ = lib.ssl_ctx_ctrl(
+                ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_OFF, None
+            )
+
+        var ex_ptr = _alloc_ex_data(
+            SslCtxExData(
+                lib_ptr,
+                alpn_wire^,
+                config.tls_config.alpn_required,
+                List[UInt8](),
+                config.tls_config.keylog_cb,
+                None,
+                cache_ptr,
+            )
+        )
+        if (
+            lib.ssl_ctx_set_ex_data(
+                ctx,
+                lib.ssl_ctx_ex_index(),
+                Optional(ex_ptr.unsafe_bitcast[NoneType]()),
+            )
+            != 1
+        ):
+            _ = lib.drain_errors()
+            _free_ex_data(ex_ptr)
+            raise TlsError.OPENSSL_ERROR
+
+        if config.tls_config.keylog_cb:
+            lib.ssl_ctx_set_keylog_callback(ctx, _fn_to_opaque(_keylog_cb))
+
+        return (ctx, ex_ptr)
+    except err:
+        lib.ssl_ctx_free(ctx)
+        raise err
+
+
 struct ClientSslCtxOwner(Deinitable, not Movable, Sync):
     """Owns a client `SSL_CTX*`, its `_SslCtxExData*`, and optional `SessionCache`.
     """
@@ -1538,118 +1701,46 @@ struct ClientSslCtxOwner(Deinitable, not Movable, Sync):
         _free_ex_data(self._ex_data)
 
     @staticmethod
+    def init_in_place(
+        ptr: MutPointer[Self, _],
+        backend: OpenSsl3Backend,
+        config: TlsClientConfig,
+        var session_cache: Optional[SessionCache] = None,
+    ) raises TlsError:
+        """Builds and initializes a `ClientSslCtxOwner` directly in uninitialized memory at `ptr`.
+
+        All fallible OpenSSL `SSL_CTX`, trust-store, and ex-data construction
+        completes before any field is written to `ptr`. If this method raises
+        `TlsError`, `ptr` remains uninitialized with zero leaked resources.
+        """
+        var parts = _build_client_ssl_ctx_parts(backend, config, session_cache)
+        Pointer(to=ptr[]._backend).unsafe_write(backend.copy())
+        ptr[].ctx = parts[0]
+        ptr[]._ex_data = parts[1]
+        Pointer(to=ptr[]._session_cache).unsafe_write(session_cache^)
+
+    @staticmethod
+    def init_in_place(
+        ptr: MutPointer[Self, _],
+        var existing: Self,
+    ):
+        """Places an already-built `ClientSslCtxOwner` into uninitialized memory at `ptr`.
+        """
+        Pointer(to=ptr[]._backend).unsafe_write(
+            Pointer(to=existing._backend).unsafe_take_pointee()
+        )
+        ptr[].ctx = existing.ctx
+        ptr[]._ex_data = existing._ex_data
+        Pointer(to=ptr[]._session_cache).unsafe_write(
+            Pointer(to=existing._session_cache).unsafe_take_pointee()
+        )
+        forget_deinit(existing^)
+
+    @staticmethod
     def build(
         backend: OpenSsl3Backend,
         config: TlsClientConfig,
         var session_cache: Optional[SessionCache] = None,
     ) raises TlsError -> Self:
-        config.validate()
-        ref lib = backend.lib()
-        _ensure_callback_abi(lib)
-        var lib_ptr = (
-            Pointer(to=lib)
-            .as_imm()
-            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
-        )
-
-        guard case .some(meth) = lib.tls_client_method() else:
-            _ = lib.drain_errors()
-            raise TlsError.BACKEND_UNAVAILABLE
-        guard case .some(ctx) = lib.ssl_ctx_new_ex(
-            lib.libctx(), None, meth
-        ) else:
-            _ = lib.drain_errors()
-            raise TlsError.OPENSSL_ERROR
-
-        try:
-            _apply_common_ssl_ctx_policy(lib, ctx, config.tls_config, False)
-
-            if config.verify_mode == TlsVerifyMode.INSECURE_SKIP_VERIFY:
-                lib.ssl_ctx_set_verify(ctx, SSL_VERIFY_NONE, None)
-            else:
-                _configure_trust_store(lib, ctx, config.root_store)
-                lib.ssl_ctx_set_verify(ctx, SSL_VERIFY_PEER, None)
-
-            if case .some(ref ccert) = config.client_cert:
-                _apply_cert_key_pair(lib, ctx, ccert)
-
-            if config.request_ocsp_staple:
-                _ = lib.ssl_ctx_ctrl(
-                    ctx,
-                    SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE,
-                    TLSEXT_STATUSTYPE_ocsp,
-                    None,
-                )
-
-            var alpn_wire = encode_alpn_wire(config.tls_config.alpn_protocols)
-            if len(alpn_wire) > 0:
-                var ptr = (
-                    alpn_wire.unsafe_ptr()
-                    .as_imm()
-                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
-                )
-                var rc = lib.ssl_ctx_set_alpn_protos(
-                    ctx, ptr, c_uint(len(alpn_wire))
-                )
-                if rc != 0:
-                    _ = lib.drain_errors()
-                    raise TlsError.INVALID_CONFIG
-
-            var cache_ptr: Optional[
-                MutPointer[SessionCacheState, MutUnsafeUntrackedOrigin]
-            ] = None
-            if case .some(ref sc) = session_cache:
-                if sc.capacity() > 0 and config.session_cache.ttl.as_ns() > 0:
-                    cache_ptr = Optional(sc.state_ptr())
-                    _ = lib.ssl_ctx_ctrl(
-                        ctx,
-                        SSL_CTRL_SET_SESS_CACHE_MODE,
-                        SSL_SESS_CACHE_CLIENT
-                        | SSL_SESS_CACHE_NO_INTERNAL_STORE,
-                        None,
-                    )
-                    lib.ssl_ctx_sess_set_new_cb(
-                        ctx, _fn_to_opaque(_client_new_session_cb)
-                    )
-                else:
-                    _ = lib.ssl_ctx_ctrl(
-                        ctx,
-                        SSL_CTRL_SET_SESS_CACHE_MODE,
-                        SSL_SESS_CACHE_OFF,
-                        None,
-                    )
-            else:
-                _ = lib.ssl_ctx_ctrl(
-                    ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_OFF, None
-                )
-
-            var ex_ptr = _alloc_ex_data(
-                SslCtxExData(
-                    lib_ptr,
-                    alpn_wire^,
-                    config.tls_config.alpn_required,
-                    List[UInt8](),
-                    config.tls_config.keylog_cb,
-                    None,
-                    cache_ptr,
-                )
-            )
-            if (
-                lib.ssl_ctx_set_ex_data(
-                    ctx,
-                    lib.ssl_ctx_ex_index(),
-                    Optional(ex_ptr.unsafe_bitcast[NoneType]()),
-                )
-                != 1
-            ):
-                _ = lib.drain_errors()
-                _free_ex_data(ex_ptr)
-                raise TlsError.OPENSSL_ERROR
-
-            if config.tls_config.keylog_cb:
-                lib.ssl_ctx_set_keylog_callback(ctx, _fn_to_opaque(_keylog_cb))
-
-            return Self(backend.copy(), ctx, ex_ptr, session_cache^)
-        except err:
-            lib.ssl_ctx_free(ctx)
-            raise err
+        var parts = _build_client_ssl_ctx_parts(backend, config, session_cache)
+        return Self(backend.copy(), parts[0], parts[1], session_cache^)

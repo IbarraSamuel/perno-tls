@@ -160,7 +160,7 @@ def main() raises:
     var example_files = List[String]()
     var ex_entries = listdir("examples")
     for entry in ex_entries:
-        if entry.endswith(".mojo"):
+        if entry.endswith(".mojo") and not entry.startswith("_"):
             example_files.append(String("examples/", entry))
 
     var examples_ok = 0

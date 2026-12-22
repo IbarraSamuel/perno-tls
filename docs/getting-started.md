@@ -117,7 +117,7 @@ def main() raises:
 
 `TlsListener.bind(io, addr, acceptor)` pairs a `TcpListener` with a `TlsAcceptor`. Calling `accept_incoming(io)` accepts the TCP socket and peer address without stalling the accept loop on the TLS handshake, returning a linear-friendly `TlsIncoming` ready to hand off to a worker fiber.
 
-> **Fiber Stack Sizing for TLS Workers:** `perno` defaults spawned fiber stacks to **64 KiB** (`65536` bytes), whereas OpenSSL 3.x X.509/handshake call frames plus `perno-tls`'s 16 KiB `write_chain` stack coalescing buffer can exceed 64 KiB under real certificate chains or `-O0` debug builds. In production servers spawning per-connection TLS fibers (e.g., `grp[].spawn(io, arg^, _worker, usable_stack_bytes=262144)` — see [`examples/tls_echo.mojo`](../examples/tls_echo.mojo)), pass **`usable_stack_bytes=262144` (256 KiB)**.
+> **Fiber Stack Sizing for TLS Workers:** `perno` defaults spawned fiber stacks to **64 KiB** (`65536` bytes), whereas OpenSSL 3.x X.509 certificate verification and handshake call frames (plus `perno-tls`'s cold-path 16 KiB stack coalescing buffer when `write_chain`/`write_vectored` packs multiple small segments) can exceed 64 KiB under real certificate chains, mTLS, or `-O0` debug builds. Always pass **`usable_stack_bytes=262144` (256 KiB)** when spawning fibers that perform TLS handshakes or TLS I/O (e.g., `grp.spawn(io, _worker, usable_stack_bytes=262144)` or `grp[].spawn(io, arg^, _worker, usable_stack_bytes=262144)` — see [`examples/tls_echo.mojo`](../examples/tls_echo.mojo)).
 
 ```mojo
 from std.collections import Array
@@ -157,7 +157,7 @@ def run_tls_echo[
                     conn.write_all(sio, Span(buf)[0:n])
                     echoed += n
 
-        grp.spawn(io, _worker)
+        grp.spawn(io, _worker, usable_stack_bytes=262144)
 
         var stream = connector.connect_addr(
             io, addr, "localhost", timeout=Optional(Duration.secs(5))
