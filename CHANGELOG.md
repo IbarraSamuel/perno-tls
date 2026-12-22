@@ -6,8 +6,17 @@ Perno-TLS follows semantic versioning across lockstep `0.x` ecosystem releases
 
 ## [Unreleased]
 
+## [v1.3.1] - 2026-12-22
+
+Patch release for Mojo `1.3.0` (`package.version = "0.2.0"`).
+
 ### Changed
 
+- **Packaging & Upstream Pin (`pixi-build-mojo >=0.3.0,<1`, `perno v1.3.1`)**:
+  - Updated `pixi.toml` to require `pixi-build-mojo >=0.3.0,<1` with explicit
+    `format = "precompiled"` under `[package.build.config.pkg]`.
+  - Updated pinned upstream `perno` dependency (and CI packaging checkout) from
+    `v1.3.0` to `v1.3.1` and refreshed `pixi.lock`.
 - **Stable Mojo `1.3.0` (`421b1046`) Toolchain Upgrade**:
   - Switched Conda packaging to the stable `https://conda.modular.com/max/`
     channel and exact-pinned `mojo ==1.3.0` / `mojo-compiler ==1.3.0` across
