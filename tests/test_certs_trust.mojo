@@ -655,5 +655,75 @@ def test_shared_default_backend_and_ssl_cert_dir_trust_store() raises:
             pass
 
 
+def test_ssl_cert_dir_non_hashed_fallback() raises:
+    """P2-10: `SSL_CERT_DIR` with non-hashed files must NOT skip system CA fallback.
+    """
+    var b_shared = OpenSsl3Backend.shared()
+    var cert_dir = String("/tmp/perno_tls_test_ssl_cert_dir_unhashed")
+    var readme_file = cert_dir + "/README.txt"
+    var unhashed_pem = cert_dir + "/plain_ca.pem"
+    try:
+        remove(readme_file)
+    except:
+        pass
+    try:
+        remove(unhashed_pem)
+    except:
+        pass
+    try:
+        rmdir(cert_dir)
+    except:
+        pass
+    mkdir(cert_dir)
+    var f1 = open(readme_file, "w")
+    f1.write("not a hashed cert dir\n")
+    f1^.close()
+    var f2 = open(unhashed_pem, "w")
+    f2.write(CA_CERT_PEM)
+    f2^.close()
+
+    var prev_cert_file = getenv("SSL_CERT_FILE", "")
+    var prev_cert_dir = getenv("SSL_CERT_DIR", "")
+    _ = unsetenv("SSL_CERT_FILE")
+    _ = setenv("SSL_CERT_DIR", cert_dir, True)
+    try:
+        var cli_ctx = ClientSslCtxOwner.build(
+            b_shared, TlsClientConfig(verify_mode=TlsVerifyMode.FULL)
+        )
+        ref lib = b_shared.lib()
+        guard case .some(xstore) = lib.ssl_ctx_get_cert_store(cli_ctx.ctx) else:
+            raise Error("Expected X509_STORE")
+        guard case .some(objs) = lib.x509_store_get0_objects(xstore) else:
+            raise Error("Expected X509_STORE objects")
+        # Because cert_dir has no `<8-hex>.<digits>` files, trust store loader
+        # must fall back to system/conda CA roots (>= 1 loaded anchor).
+        assert_true(
+            Int(lib.openssl_sk_num(objs)) >= 1,
+            "non-hashed SSL_CERT_DIR must fall back to system CA roots",
+        )
+        _ = cli_ctx^
+    finally:
+        if prev_cert_file != "":
+            _ = setenv("SSL_CERT_FILE", prev_cert_file, True)
+        else:
+            _ = unsetenv("SSL_CERT_FILE")
+        if prev_cert_dir != "":
+            _ = setenv("SSL_CERT_DIR", prev_cert_dir, True)
+        else:
+            _ = unsetenv("SSL_CERT_DIR")
+        try:
+            remove(readme_file)
+        except:
+            pass
+        try:
+            remove(unhashed_pem)
+        except:
+            pass
+        try:
+            rmdir(cert_dir)
+        except:
+            pass
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

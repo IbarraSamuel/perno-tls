@@ -130,6 +130,8 @@ def test_cross_compile_perno_tls_modules_linux() raises:
     var modules: List[String] = [
         "perno_tls/error.mojo",
         "perno_tls/ffi/openssl3.mojo",
+        "perno_tls/stats.mojo",
+        "perno_tls/backend/openssl3.mojo",
         "perno_tls/config.mojo",
         "perno_tls/certs.mojo",
         "perno_tls/tickets.mojo",
@@ -138,6 +140,10 @@ def test_cross_compile_perno_tls_modules_linux() raises:
         "perno_tls/session.mojo",
         "perno_tls/stream.mojo",
         "perno_tls/maybe_tls.mojo",
+        "perno_tls/acceptor.mojo",
+        "perno_tls/connector.mojo",
+        "perno_tls/listener.mojo",
+        "perno_tls/__init__.mojo",
     ]
     var triples: List[String] = [
         "x86_64-unknown-linux-gnu",

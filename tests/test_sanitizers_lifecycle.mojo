@@ -31,6 +31,7 @@ from perno.spi import (
     Io,
     Proactor,
     Runtime,
+    ShardedTcpListener,
     read_exact,
 )
 from perno_tls import (
@@ -46,6 +47,7 @@ from perno_tls import (
     TlsError,
     TlsListener,
     TlsProtocolPreset,
+    TlsReloadHandle,
     TlsServerConfig,
     TlsStream,
     TlsVerifyMode,
@@ -1198,6 +1200,272 @@ def test_multithread_tsan_sharded_runtime_tickets() raises:
     )
 
     var app = _ShardedRuntimeTsanApp(acceptor^, connector^, pair_a^, pair_b^)
+    assert_true(
+        run_live_runtime(
+            app, RuntimeConfig(num_p_shards=2, enable_heartbeat=False)
+        )
+    )
+    _ = app^
+    _ = backend^
+
+
+def _sharded_listener_driver_worker[
+    P: Proactor
+](
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
+]:
+    var d = arg.unsafe_bitcast[_ShardedRuntimeDriver[P]]()
+    for _ in range(400):
+        if d[].ready_ptr[].load[ordering=.acquire]() != UInt8(0):
+            break
+        sleep(0.005)
+    var port = d[].addr_ptr[].port()
+    if port > 0:
+        try:
+            var rel_args = _TsanReloadArgs(
+                d[].acceptor.copy(), d[].pair_a.copy(), d[].pair_b.copy()
+            )
+            var rel_thr = Thread.spawn(
+                _tsan_reload_worker,
+                Pointer(to=rel_args)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            )
+
+            # Each client thread gets its own isolated SHARD_LOCAL cache sharing the same prewarmed SSL_CTX
+            var c1 = _ShardedTsanClientArgs(
+                d[].connector.with_shard_local_cache(), port, 12
+            )
+            var c2 = _ShardedTsanClientArgs(
+                d[].connector.with_shard_local_cache(), port, 12
+            )
+            var c3 = _ShardedTsanClientArgs(
+                d[].connector.with_shard_local_cache(), port, 12
+            )
+            var t1 = Thread.spawn(
+                _sharded_tsan_client_worker,
+                Pointer(to=c1)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            )
+            var t2 = Thread.spawn(
+                _sharded_tsan_client_worker,
+                Pointer(to=c2)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            )
+            var t3 = Thread.spawn(
+                _sharded_tsan_client_worker,
+                Pointer(to=c3)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            )
+            _ = t1.join()
+            _ = t2.join()
+            _ = t3.join()
+
+            rel_args.stop_flag.store[ordering=.release](UInt8(1))
+            _ = rel_thr.join()
+
+            d[].total_ok.store[ordering=.release](
+                c1.ok_count.load[ordering=.acquire]()
+                + c2.ok_count.load[ordering=.acquire]()
+                + c3.ok_count.load[ordering=.acquire]()
+            )
+            d[].total_resumed.store[ordering=.release](
+                c1.resumed_count.load[ordering=.acquire]()
+                + c2.resumed_count.load[ordering=.acquire]()
+                + c3.resumed_count.load[ordering=.acquire]()
+            )
+            d[].total_ops.store[ordering=.release](
+                rel_args.reloads.load[ordering=.acquire]()
+            )
+            c1.connector.clear_cache()
+            c2.connector.clear_cache()
+            c3.connector.clear_cache()
+        except:
+            pass
+
+    d[].rt_ptr[].request_stop()
+    return arg
+
+
+struct _ShardedListenerTsanApp(LiveRuntimeApp):
+    comptime Result = Bool
+    var acceptor: TlsAcceptor
+    var connector: TlsConnector
+    var pair_a: CertKeyPair
+    var pair_b: CertKeyPair
+
+    def __init__(
+        out self,
+        var acceptor: TlsAcceptor,
+        var connector: TlsConnector,
+        var pair_a: CertKeyPair,
+        var pair_b: CertKeyPair,
+    ):
+        self.acceptor = acceptor^
+        self.connector = connector^
+        self.pair_a = pair_a^
+        self.pair_b = pair_b^
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        rt.start()
+        var bound_addr = SockAddr()
+        var ready = Atomic[UInt8](UInt8(0))
+        var accepted = Atomic[UInt64](UInt64(0))
+        var listener = ShardedTcpListener.create(
+            rt,
+            SockAddr.loopback(0),
+            on_bound=Optional(
+                Pointer(to=bound_addr).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+            ),
+            ready_flag=Optional(
+                Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+            ),
+        )
+        var l_ptr = Pointer(to=listener).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var acc_ptr = Pointer(to=self.acceptor).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var cnt_ptr = Pointer(to=accepted).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+
+        var drv = _ShardedRuntimeDriver[P](
+            Pointer(to=rt).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            self.acceptor.copy(),
+            self.connector.copy(),
+            self.pair_a.copy(),
+            self.pair_b.copy(),
+        )
+        var dthr = Thread.spawn(
+            _sharded_listener_driver_worker[P],
+            Pointer(to=drv)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        )
+
+        def _shard_worker(
+            mut io: FiberIo[P],
+            shard_idx: Int,
+            tok: StopToken,
+        ) raises {var l_ptr, var acc_ptr, var cnt_ptr}:
+            var shard_acc = l_ptr[].open_shard(io, shard_idx, tok)
+            with shard_acc^.closing(io) as sa:
+                with io.scope() as grp:
+                    while not tok.stop_requested():
+                        var tcp: TcpStream
+                        var peer: SockAddr
+                        try:
+                            tcp, peer = sa.accept(io, tok)
+                        except err:
+                            if err == IoError.STOPPED or tok.stop_requested():
+                                break
+                            continue
+                        _ = peer
+
+                        def _conn(
+                            mut sio: FiberIo[P],
+                            var stream: TcpStream,
+                        ) {var acc_ptr, var cnt_ptr, imm tok}:
+                            try:
+                                var s = acc_ptr[].accept(
+                                    sio,
+                                    stream^,
+                                    timeout=Optional(Duration.secs(2)),
+                                    stop_token=tok,
+                                )
+                                with s^.closing(sio) as g:
+                                    var buf = Array[UInt8, 8](fill=UInt8(0))
+                                    var n = g.read(sio, Span(buf))
+                                    if n > 0:
+                                        g.write_all(sio, Span(buf)[0:n])
+                                    _ = cnt_ptr[].fetch_add[ordering=.relaxed](
+                                        UInt64(1)
+                                    )
+                            except:
+                                pass
+
+                        grp[].spawn(io, tcp^, _conn, usable_stack_bytes=262144)
+
+        rt.run_on_all_shards(_shard_worker, usable_stack_bytes=262144)
+        assert_equal(dthr.join(), Int32(0))
+        assert_true(listener.total_accepted() >= UInt64(36))
+        _ = listener^
+        assert_equal(ready.load[ordering=.acquire](), UInt8(1))
+        assert_true(bound_addr.port() > 0)
+        assert_equal(drv.total_ok.load[ordering=.acquire](), UInt64(36))
+        assert_true(accepted.load[ordering=.acquire]() >= UInt64(36))
+        var handle = self.acceptor.reload_handle()
+        var ops = drv.total_ops.load[ordering=.acquire]()
+        assert_true(ops >= UInt64(1))
+        assert_equal(handle.total_reloads(), ops)
+        assert_true(handle.ticket_ring_total_keys() >= 1)
+        var srv_stats = handle.stats()
+        var cli_stats = self.connector.stats()
+        assert_true(srv_stats.handshakes_completed >= UInt64(36))
+        assert_equal(srv_stats.active_sessions, UInt64(0))
+        assert_true(cli_stats.handshakes_completed >= UInt64(36))
+        assert_equal(cli_stats.active_sessions, UInt64(0))
+        return True
+
+
+def test_multithread_tsan_sharded_tcp_listener_reload_and_stats() raises:
+    """P2-20b TSan test: explicit `ShardedTcpListener` + multi-shard `Runtime(num_p_shards=2)`
+    with concurrent `TlsAcceptor.reload()`, `TlsReloadHandle`, `with_shard_local_cache()`,
+    and `enable_stats=True`.
+    """
+    var backend = OpenSsl3Backend()
+    var pair_a = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var pair_b = CertKeyPair.from_pem_bytes(
+        ALT_CERT_PEM.as_bytes(),
+        ALT_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var roots = RootCertStore.empty(Optional(backend.copy()))
+    _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+
+    var acceptor = TlsAcceptor(
+        TlsServerConfig(
+            pair_a.copy(),
+            enable_tickets=True,
+            tls_config=TlsConfig(
+                preset=TlsProtocolPreset.TLS_1_3_ONLY, enable_stats=True
+            ),
+        ),
+        backend=Optional(backend.copy()),
+    )
+    var connector = TlsConnector(
+        TlsClientConfig(
+            root_store=Optional(roots^),
+            session_cache=SessionCacheConfig(
+                max_entries=32,
+                ttl=Duration.secs(60),
+                mode=SessionCacheMode.SHARED,
+            ),
+            tls_config=TlsConfig(
+                preset=TlsProtocolPreset.TLS_1_3_ONLY, enable_stats=True
+            ),
+        ),
+        backend=Optional(backend.copy()),
+    )
+
+    var app = _ShardedListenerTsanApp(acceptor^, connector^, pair_a^, pair_b^)
     assert_true(
         run_live_runtime(
             app, RuntimeConfig(num_p_shards=2, enable_heartbeat=False)

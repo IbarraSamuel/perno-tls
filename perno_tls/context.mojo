@@ -11,6 +11,7 @@ from std.memory import (
     ThinAllocation,
     alloc,
     dealloc,
+    unsafe_memcpy,
 )
 from std.os import getenv, listdir
 from std.os.path import exists, isdir
@@ -52,6 +53,7 @@ from perno_tls.ffi.openssl3 import (
     SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB,
     SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG,
     SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP,
+    SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE,
     SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
     SSL_MODE_ENABLE_PARTIAL_WRITE,
     SSL_MODE_RELEASE_BUFFERS,
@@ -71,6 +73,7 @@ from perno_tls.ffi.openssl3 import (
     SSL_VERIFY_NONE,
     SSL_VERIFY_PEER,
     TLSEXT_NAMETYPE_host_name,
+    TLSEXT_STATUSTYPE_ocsp,
     X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS,
     BytePtr,
     CStr,
@@ -102,13 +105,15 @@ comptime _ZERO_U64: UInt64 = 0
 
 @inline(.never)
 def _cb_ssl_get_ssl_ctx_slot() -> (
-    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+    MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
 ):
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_cb_ssl_get_ssl_ctx"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -118,13 +123,15 @@ def _cb_ssl_get_ssl_ctx_slot() -> (
 
 @inline(.never)
 def _cb_ssl_ctx_get_ex_data_slot() -> (
-    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+    MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
 ):
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_cb_ssl_ctx_get_ex_data"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -134,13 +141,15 @@ def _cb_ssl_ctx_get_ex_data_slot() -> (
 
 @inline(.never)
 def _cb_ssl_get_ex_data_slot() -> (
-    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+    MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
 ):
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_cb_ssl_get_ex_data"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -172,7 +181,7 @@ def _ensure_callback_abi(ref lib: OpenSslLib):
 @inline(.always)
 def _recover_ctx_ex_data(
     ssl: Opaque,
-) -> Optional[ImmPointer[SslCtxExData, ImmUntrackedOrigin]]:
+) -> Optional[ImmPointer[SslCtxExData, ImmUnsafeUntrackedOrigin]]:
     var idx = ssl_ctx_ex_index_cached()
     if idx < 0:
         return None
@@ -192,7 +201,7 @@ def _recover_ctx_ex_data(
 @inline(.always)
 def _recover_ssl_ex_data(
     ssl: Opaque,
-) -> Optional[MutPointer[ClientSslExData, MutUntrackedOrigin]]:
+) -> Optional[MutPointer[ClientSslExData, MutUnsafeUntrackedOrigin]]:
     var idx = ssl_ex_index_cached()
     if idx < 0:
         return None
@@ -214,30 +223,30 @@ struct SslCtxExData(Deinitable, Movable):
     """Immutable per-`SSL_CTX` callback state attached at `ssl_ctx_ex_index()`.
     """
 
-    var lib_ptr: ImmPointer[OpenSslLib, ImmUntrackedOrigin]
+    var lib_ptr: ImmPointer[OpenSslLib, ImmUnsafeUntrackedOrigin]
     var alpn_wire: List[UInt8]
     var alpn_required: Bool
     var ocsp_der: List[UInt8]
     var keylog_cb: Optional[KeylogCallbackFn]
     var ticket_snapshot: Optional[
-        ImmPointer[TicketKeySnapshot, ImmUntrackedOrigin]
+        ImmPointer[TicketKeySnapshot, ImmUnsafeUntrackedOrigin]
     ]
     var session_cache_ptr: Optional[
-        MutPointer[SessionCacheState, MutUntrackedOrigin]
+        MutPointer[SessionCacheState, MutUnsafeUntrackedOrigin]
     ]
 
     def __init__(
         out self,
-        lib_ptr: ImmPointer[OpenSslLib, ImmUntrackedOrigin],
+        lib_ptr: ImmPointer[OpenSslLib, ImmUnsafeUntrackedOrigin],
         var alpn_wire: List[UInt8],
         alpn_required: Bool,
         var ocsp_der: List[UInt8],
         keylog_cb: Optional[KeylogCallbackFn],
         ticket_snapshot: Optional[
-            ImmPointer[TicketKeySnapshot, ImmUntrackedOrigin]
+            ImmPointer[TicketKeySnapshot, ImmUnsafeUntrackedOrigin]
         ],
         session_cache_ptr: Optional[
-            MutPointer[SessionCacheState, MutUntrackedOrigin]
+            MutPointer[SessionCacheState, MutUnsafeUntrackedOrigin]
         ],
     ):
         self.lib_ptr = lib_ptr
@@ -255,10 +264,21 @@ struct ClientSslExData(Deinitable, Movable):
 
     var cache_key: String
     var now_ns: UInt64
+    var session_cache_ptr: Optional[
+        MutPointer[SessionCacheState, MutUnsafeUntrackedOrigin]
+    ]
 
-    def __init__(out self, var cache_key: String, now_ns: UInt64):
+    def __init__(
+        out self,
+        var cache_key: String,
+        now_ns: UInt64,
+        session_cache_ptr: Optional[
+            MutPointer[SessionCacheState, MutUnsafeUntrackedOrigin]
+        ] = None,
+    ):
         self.cache_key = cache_key^
         self.now_ns = now_ns
+        self.session_cache_ptr = session_cache_ptr
 
 
 # ===-----------------------------------------------------------------------===#
@@ -308,13 +328,13 @@ def configure_peer_verification(
                 unsafe_from_ptr=sni_to_send.as_c_string_span()
                 .ptr()
                 .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             var sni_parg = Optional(
                 sni_cstr.ptr()
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var rc = lib.ssl_ctrl(
                 ssl,
@@ -342,7 +362,7 @@ def configure_peer_verification(
                 unsafe_from_ptr=ip_copy.as_c_string_span()
                 .ptr()
                 .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             var rc = lib.x509_verify_param_set1_ip_asc(vparam, ip_cstr)
             _ = ip_copy^
@@ -356,7 +376,7 @@ def configure_peer_verification(
                 unsafe_from_ptr=host_copy.as_c_string_span()
                 .ptr()
                 .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             var rc = lib.x509_verify_param_set1_host(
                 vparam, host_cstr, c_size_t(host_len)
@@ -374,7 +394,7 @@ def configure_peer_verification(
 
 def _sni_servername_cb(
     ssl: Opaque,
-    al: MutPointer[c_int, MutUntrackedOrigin],
+    al: MutPointer[c_int, MutUnsafeUntrackedOrigin],
     arg: OpaqueOpt,
 ) abi("C") -> c_int:
     guard case .some(snap_raw) = arg else:
@@ -401,8 +421,8 @@ def _sni_servername_cb(
 
 def _alpn_select_cb(
     ssl: Opaque,
-    out_ptr: MutPointer[Optional[ImmBytePtr], MutUntrackedOrigin],
-    outlen_ptr: MutPointer[UInt8, MutUntrackedOrigin],
+    out_ptr: MutPointer[Optional[ImmBytePtr], MutUnsafeUntrackedOrigin],
+    outlen_ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     in_ptr_opt: Optional[ImmBytePtr],
     inlen: c_uint,
     arg: OpaqueOpt,
@@ -476,8 +496,11 @@ def _ocsp_status_cb(ssl: Opaque, arg: OpaqueOpt) abi("C") -> c_int:
         return SSL_TLSEXT_ERR_NOACK
 
     var bptr = buf.unsafe_bitcast[UInt8]()
-    for i in range(n):
-        bptr[unsafe_offset=i] = ex_ptr[].ocsp_der[i]
+    unsafe_memcpy(
+        dest=bptr,
+        src=ex_ptr[].ocsp_der.unsafe_ptr().as_imm(),
+        count=n,
+    )
 
     var rc = lib.ssl_ctrl(
         ssl,
@@ -528,15 +551,16 @@ def _ticket_key_evp_cb(
 
 
 def _client_new_session_cb(ssl: Opaque, sess: Opaque) abi("C") -> c_int:
-    var ex_opt = _recover_ctx_ex_data(ssl)
-    guard case .some(ex_ptr) = ex_opt else:
-        return c_int(0)
-    guard case .some(cache_ptr) = ex_ptr[].session_cache_ptr else:
-        return c_int(0)
     var ssl_ex_opt = _recover_ssl_ex_data(ssl)
     guard case .some(client_ex) = ssl_ex_opt else:
         return c_int(0)
     if client_ex[].cache_key.byte_length() == 0:
+        return c_int(0)
+    var cache_ptr_opt = client_ex[].session_cache_ptr
+    if not cache_ptr_opt:
+        if case .some(ex_ptr) = _recover_ctx_ex_data(ssl):
+            cache_ptr_opt = ex_ptr[].session_cache_ptr
+    guard case .some(cache_ptr) = cache_ptr_opt else:
         return c_int(0)
     # Returning 1 transfers OpenSSL's initial SSL_SESSION reference to the cache
     # without double SSL_SESSION_up_ref; returning 0 lets OpenSSL free `sess`.
@@ -608,7 +632,7 @@ def _apply_common_ssl_ctx_policy(
         unsafe_from_ptr=c12.as_c_string_span()
         .ptr()
         .as_imm()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var rc12 = lib.ssl_ctx_set_cipher_list(ctx, c12_cstr)
     _ = c12^
@@ -623,7 +647,7 @@ def _apply_common_ssl_ctx_policy(
         unsafe_from_ptr=c13.as_c_string_span()
         .ptr()
         .as_imm()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var rc13 = lib.ssl_ctx_set_ciphersuites(ctx, c13_cstr)
     _ = c13^
@@ -670,6 +694,29 @@ def _count_store_objects(ref lib: OpenSslLib, ctx: Opaque) -> Int:
     return n if n > 0 else 0
 
 
+def _is_openssl_hash_cert_name(name: StringSpan) -> Bool:
+    """Returns `True` if `name` matches OpenSSL `X509_LOOKUP_hash_dir` `<8-hex>.<digits>` naming.
+    """
+    var b = name.as_bytes()
+    var n = len(b)
+    if n < 10 or b[8] != UInt8(ord(".")):
+        return False
+    for i in range(8):
+        var ch = b[i]
+        var is_hex = (
+            (ch >= UInt8(ord("0")) and ch <= UInt8(ord("9")))
+            or (ch >= UInt8(ord("a")) and ch <= UInt8(ord("f")))
+            or (ch >= UInt8(ord("A")) and ch <= UInt8(ord("F")))
+        )
+        if not is_hex:
+            return False
+    for i in range(9, n):
+        var ch = b[i]
+        if ch < UInt8(ord("0")) or ch > UInt8(ord("9")):
+            return False
+    return True
+
+
 def _try_load_verify_file(
     ref lib: OpenSslLib, ctx: Opaque, var path: String
 ) -> Bool:
@@ -680,7 +727,7 @@ def _try_load_verify_file(
         unsafe_from_ptr=path.as_c_string_span()
         .ptr()
         .as_imm()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var rc = lib.ssl_ctx_load_verify_file(ctx, cstr)
     _ = path^
@@ -693,18 +740,22 @@ def _try_load_verify_dir(
 ) -> Bool:
     if path.byte_length() == 0 or not exists(path) or not isdir(path):
         return False
-    var has_entries: Bool
+    var has_hashed_cert = False
     try:
-        has_entries = len(listdir(path)) > 0
+        var entries = listdir(path)
+        for i in range(len(entries)):
+            if _is_openssl_hash_cert_name(entries[i]):
+                has_hashed_cert = True
+                break
     except:
-        has_entries = False
-    if not has_entries:
+        has_hashed_cert = False
+    if not has_hashed_cert:
         return False
     var cstr = CStr(
         unsafe_from_ptr=path.as_c_string_span()
         .ptr()
         .as_imm()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var rc = lib.ssl_ctx_load_verify_dir(ctx, cstr)
     _ = path^
@@ -784,7 +835,7 @@ def _configure_trust_store(
 
 def _alloc_ex_data(
     var ex: SslCtxExData,
-) -> MutPointer[SslCtxExData, MutUntrackedOrigin]:
+) -> MutPointer[SslCtxExData, MutUnsafeUntrackedOrigin]:
     var layout = Layout[SslCtxExData].single()
     var mem = alloc(layout)
     var ptr = mem^.into_thin().unsafe_leak()
@@ -792,7 +843,7 @@ def _alloc_ex_data(
     return ptr
 
 
-def _free_ex_data(ptr: MutPointer[SslCtxExData, MutUntrackedOrigin]):
+def _free_ex_data(ptr: MutPointer[SslCtxExData, MutUnsafeUntrackedOrigin]):
     ptr.unsafe_deinit_pointee()
     dealloc(
         ThinAllocation[SslCtxExData](unsafe_owned_ptr=ptr).unsafe_with_layout(
@@ -803,17 +854,17 @@ def _free_ex_data(ptr: MutPointer[SslCtxExData, MutUntrackedOrigin]):
 
 def _build_single_server_ctx(
     ref lib: OpenSslLib,
-    lib_ptr: ImmPointer[OpenSslLib, ImmUntrackedOrigin],
+    lib_ptr: ImmPointer[OpenSslLib, ImmUnsafeUntrackedOrigin],
     cert: CertKeyPair,
     alpn_protocols: List[String],
     alpn_required: Bool,
     ocsp_response: Optional[OcspResponse],
     cfg: TlsServerConfig,
     ticket_snapshot: Optional[
-        ImmPointer[TicketKeySnapshot, ImmUntrackedOrigin]
+        ImmPointer[TicketKeySnapshot, ImmUnsafeUntrackedOrigin]
     ],
 ) raises TlsError -> Tuple[
-    Opaque, MutPointer[SslCtxExData, MutUntrackedOrigin]
+    Opaque, MutPointer[SslCtxExData, MutUnsafeUntrackedOrigin]
 ]:
     guard case .some(meth) = lib.tls_server_method() else:
         _ = lib.drain_errors()
@@ -865,8 +916,14 @@ def _build_single_server_ctx(
         var ocsp_bytes = List[UInt8]()
         if case .some(ref ocsp) = ocsp_response:
             var sp = ocsp.as_bytes()
-            for i in range(len(sp)):
-                ocsp_bytes.append(sp[i])
+            var sp_len = len(sp)
+            if sp_len > 0:
+                ocsp_bytes = List[UInt8](length=sp_len, fill=UInt8(0))
+                unsafe_memcpy(
+                    dest=ocsp_bytes.unsafe_ptr(),
+                    src=sp.unsafe_ptr().as_imm(),
+                    count=sp_len,
+                )
 
         var ex_ptr = _alloc_ex_data(
             SslCtxExData(
@@ -931,9 +988,9 @@ struct SniTableSnapshot(Deinitable, Movable):
     var wildcard_suffixes: List[String]
     var wildcard_ctxs: List[Opaque]
     var all_ctxs: List[Opaque]
-    var all_ex_data: List[MutPointer[SslCtxExData, MutUntrackedOrigin]]
+    var all_ex_data: List[MutPointer[SslCtxExData, MutUnsafeUntrackedOrigin]]
     var ticket_snapshot: Optional[
-        MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+        MutPointer[TicketKeySnapshot, MutUnsafeUntrackedOrigin]
     ]
     var strict_sni: Bool
     var alpn_required: Bool
@@ -950,9 +1007,11 @@ struct SniTableSnapshot(Deinitable, Movable):
         var wildcard_suffixes: List[String],
         var wildcard_ctxs: List[Opaque],
         var all_ctxs: List[Opaque],
-        var all_ex_data: List[MutPointer[SslCtxExData, MutUntrackedOrigin]],
+        var all_ex_data: List[
+            MutPointer[SslCtxExData, MutUnsafeUntrackedOrigin]
+        ],
         ticket_snapshot: Optional[
-            MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+            MutPointer[TicketKeySnapshot, MutUnsafeUntrackedOrigin]
         ],
         strict_sni: Bool,
         bio_buf_size: Int = TlsConfig.DEFAULT_BIO_BUF_SIZE,
@@ -999,14 +1058,16 @@ struct SniTableSnapshot(Deinitable, Movable):
         ref lib = backend.lib()
         _ensure_callback_abi(lib)
         var lib_ptr = (
-            Pointer(to=lib).as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+            Pointer(to=lib)
+            .as_imm()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
 
         var ticket_snap_ptr: Optional[
-            MutPointer[TicketKeySnapshot, MutUntrackedOrigin]
+            MutPointer[TicketKeySnapshot, MutUnsafeUntrackedOrigin]
         ] = None
         var ticket_snap_imm: Optional[
-            ImmPointer[TicketKeySnapshot, ImmUntrackedOrigin]
+            ImmPointer[TicketKeySnapshot, ImmUnsafeUntrackedOrigin]
         ] = None
         if config.enable_tickets:
             if case .some(ref ring) = ticket_ring:
@@ -1017,7 +1078,9 @@ struct SniTableSnapshot(Deinitable, Movable):
                 ticket_snap_imm = Optional(p.as_imm())
 
         var all_ctxs = List[Opaque]()
-        var all_ex_data = List[MutPointer[SslCtxExData, MutUntrackedOrigin]]()
+        var all_ex_data = List[
+            MutPointer[SslCtxExData, MutUnsafeUntrackedOrigin]
+        ]()
         var exact_domains = List[String]()
         var exact_ctxs = List[Opaque]()
         var wildcard_suffixes = List[String]()
@@ -1043,9 +1106,11 @@ struct SniTableSnapshot(Deinitable, Movable):
                 var norm = normalize_sni_name(entry.server_name)
                 if norm.byte_length() == 0:
                     raise TlsError.INVALID_CONFIG
-                var alpn = (
-                    entry.alpn_protocols.value().copy() if entry.alpn_protocols else config.tls_config.alpn_protocols.copy()
-                )
+                var alpn: List[String]
+                if case .some(ref entry_alpn) = entry.alpn_protocols:
+                    alpn = entry_alpn.copy()
+                else:
+                    alpn = config.tls_config.alpn_protocols.copy()
                 var entry_alpn_req = entry.alpn_required.or_else(
                     config.tls_config.alpn_required
                 )
@@ -1112,7 +1177,7 @@ struct SniTableSnapshot(Deinitable, Movable):
         var self_arg = Optional(
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if (
             lib.ssl_ctx_callback_ctrl(
@@ -1169,7 +1234,7 @@ struct AcceptorSnapshotBox(Deinitable, not Movable):
 
 def _alloc_snapshot_box(
     var snapshot: SniTableSnapshot,
-) raises TlsError -> MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin]:
+) raises TlsError -> MutPointer[AcceptorSnapshotBox, MutUnsafeUntrackedOrigin]:
     var layout = Layout[AcceptorSnapshotBox].single()
     var mem = alloc(layout)
     var ptr = mem^.into_thin().unsafe_leak()
@@ -1194,7 +1259,7 @@ def _alloc_snapshot_box(
 
 @inline(.always)
 def _release_snapshot_box(
-    box: MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin],
+    box: MutPointer[AcceptorSnapshotBox, MutUnsafeUntrackedOrigin],
 ):
     if box[].refs.fetch_sub[ordering=.acquire_release](UInt64(1)) == UInt64(1):
         box.unsafe_deinit_pointee()
@@ -1209,11 +1274,11 @@ struct AcceptorSnapshotGuard(Copyable, Deinitable, Movable, Send):
     """Refcounted pin keeping a `SniTableSnapshot` and its `SSL_CTX*`s alive for a connection.
     """
 
-    var _box: MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin]
+    var _box: MutPointer[AcceptorSnapshotBox, MutUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __init__(
-        out self, box: MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin]
+        out self, box: MutPointer[AcceptorSnapshotBox, MutUnsafeUntrackedOrigin]
     ):
         self._box = box
 
@@ -1270,6 +1335,7 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
     var _reload_lock: SpinLock
     var _config_gen: Atomic[UInt64]
     var _ticket_gen: Atomic[UInt64]
+    var _ticket_key_count: Atomic[UInt64]
 
     def __init__(
         out self,
@@ -1278,8 +1344,11 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
     ) raises TlsError:
         config.validate()
         var ring: Optional[TicketKeyRing] = None
+        var key_count: UInt64 = 0
         if config.enable_tickets:
-            ring = Optional(TicketKeyRing(backend))
+            var created = TicketKeyRing(backend)
+            key_count = UInt64(created.total_keys())
+            ring = Optional(created^)
         var snap = SniTableSnapshot.build(backend, config, ring)
         var box = _alloc_snapshot_box(snap^)
         self._backend = backend^
@@ -1290,10 +1359,11 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
         self._reload_lock = SpinLock()
         self._config_gen = Atomic[UInt64](UInt64(0))
         self._ticket_gen = Atomic[UInt64](UInt64(0))
+        self._ticket_key_count = Atomic[UInt64](key_count)
 
     def __deinit__(deinit self):
         var addr = self._current.load[ordering=.acquire]()
-        var box = MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin](
+        var box = MutPointer[AcceptorSnapshotBox, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(addr)
         )
         _release_snapshot_box(box)
@@ -1303,7 +1373,7 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
         """Wait-free snapshot acquire: never acquires `_reload_lock`."""
         _ = self._acquiring.fetch_add[ordering=.sequential](UInt64(1))
         var addr = self._current.load[ordering=.sequential]()
-        var box = MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin](
+        var box = MutPointer[AcceptorSnapshotBox, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(addr)
         )
         _ = box[].refs.fetch_add[ordering=.relaxed](UInt64(1))
@@ -1312,7 +1382,7 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
 
     def _swap_and_release_old(
         mut self,
-        new_box: MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin],
+        new_box: MutPointer[AcceptorSnapshotBox, MutUnsafeUntrackedOrigin],
     ):
         var old_addr = self._current.load[ordering=.acquire]()
         while not self._current.compare_exchange[
@@ -1320,7 +1390,7 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
             failure_ordering=.sequential,
         ](old_addr, UInt64(Int(new_box))):
             pass
-        var old_box = MutPointer[AcceptorSnapshotBox, MutUntrackedOrigin](
+        var old_box = MutPointer[AcceptorSnapshotBox, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(old_addr)
         )
         while self._acquiring.load[ordering=.sequential]() != UInt64(0):
@@ -1355,8 +1425,12 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
                 self._ticket_gen.load[ordering=.relaxed]()
                 == observed_ticket_gen
             ):
+                var next_key_count: UInt64 = 0
+                if case .some(ref nr) = next_ring:
+                    next_key_count = UInt64(nr.total_keys())
                 self._ticket_ring = next_ring^
                 self._config = new_config^
+                self._ticket_key_count.store[ordering=.release](next_key_count)
                 var next_config_gen = self._config_gen.load[
                     ordering=.relaxed
                 ]() + UInt64(1)
@@ -1382,11 +1456,11 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
             self._reload_lock.unlock()
 
             var next_ring: TicketKeyRing
-            if not base_ring:
-                next_ring = TicketKeyRing(self._backend, new_primary.copy())
-            else:
-                next_ring = base_ring.unsafe_value().copy()
+            if case .some(ref existing_ring) = base_ring:
+                next_ring = existing_ring.copy()
                 next_ring.rotate(new_primary.copy())
+            else:
+                next_ring = TicketKeyRing(self._backend, new_primary.copy())
 
             var ring_opt = Optional(next_ring.copy())
             var snap = SniTableSnapshot.build(self._backend, cfg_copy, ring_opt)
@@ -1399,7 +1473,9 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
                 and self._ticket_gen.load[ordering=.relaxed]()
                 == observed_ticket_gen
             ):
+                var next_key_count = UInt64(next_ring.total_keys())
                 self._ticket_ring = Optional(next_ring^)
+                self._ticket_key_count.store[ordering=.release](next_key_count)
                 var next_ticket_gen = self._ticket_gen.load[
                     ordering=.relaxed
                 ]() + UInt64(1)
@@ -1425,13 +1501,9 @@ struct ServerSnapshotController(Deinitable, not Movable, Sync):
         return self._ticket_gen.load[ordering=.acquire]()
 
     @inline(.always)
-    def ticket_ring_total_keys(mut self) -> Int:
-        self._reload_lock.lock()
-        var n = (
-            self._ticket_ring.value().total_keys() if self._ticket_ring else 0
-        )
-        self._reload_lock.unlock()
-        return n
+    def ticket_ring_total_keys(self) -> Int:
+        """Returns the active ticket key ring size (wait-free atomic load)."""
+        return Int(self._ticket_key_count.load[ordering=.acquire]())
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1445,14 +1517,14 @@ struct ClientSslCtxOwner(Deinitable, not Movable, Sync):
 
     var _backend: OpenSsl3Backend
     var ctx: Opaque
-    var _ex_data: MutPointer[SslCtxExData, MutUntrackedOrigin]
+    var _ex_data: MutPointer[SslCtxExData, MutUnsafeUntrackedOrigin]
     var _session_cache: Optional[SessionCache]
 
     def __init__(
         out self,
         var backend: OpenSsl3Backend,
         ctx: Opaque,
-        ex_data: MutPointer[SslCtxExData, MutUntrackedOrigin],
+        ex_data: MutPointer[SslCtxExData, MutUnsafeUntrackedOrigin],
         var session_cache: Optional[SessionCache],
     ):
         self._backend = backend^
@@ -1475,7 +1547,9 @@ struct ClientSslCtxOwner(Deinitable, not Movable, Sync):
         ref lib = backend.lib()
         _ensure_callback_abi(lib)
         var lib_ptr = (
-            Pointer(to=lib).as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+            Pointer(to=lib)
+            .as_imm()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
 
         guard case .some(meth) = lib.tls_client_method() else:
@@ -1499,12 +1573,20 @@ struct ClientSslCtxOwner(Deinitable, not Movable, Sync):
             if case .some(ref ccert) = config.client_cert:
                 _apply_cert_key_pair(lib, ctx, ccert)
 
+            if config.request_ocsp_staple:
+                _ = lib.ssl_ctx_ctrl(
+                    ctx,
+                    SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE,
+                    TLSEXT_STATUSTYPE_ocsp,
+                    None,
+                )
+
             var alpn_wire = encode_alpn_wire(config.tls_config.alpn_protocols)
             if len(alpn_wire) > 0:
                 var ptr = (
                     alpn_wire.unsafe_ptr()
                     .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
                 var rc = lib.ssl_ctx_set_alpn_protos(
                     ctx, ptr, c_uint(len(alpn_wire))
@@ -1514,7 +1596,7 @@ struct ClientSslCtxOwner(Deinitable, not Movable, Sync):
                     raise TlsError.INVALID_CONFIG
 
             var cache_ptr: Optional[
-                MutPointer[SessionCacheState, MutUntrackedOrigin]
+                MutPointer[SessionCacheState, MutUnsafeUntrackedOrigin]
             ] = None
             if case .some(ref sc) = session_cache:
                 if sc.capacity() > 0 and config.session_cache.ttl.as_ns() > 0:

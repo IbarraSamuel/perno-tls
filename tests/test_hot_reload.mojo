@@ -17,6 +17,7 @@ from perno_tls import (
     TlsAcceptor,
     TlsConnector,
     TlsListener,
+    TlsReloadHandle,
 )
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.certs import (
@@ -799,6 +800,64 @@ def test_acceptor_reload_and_ticket_rotation_counters() raises:
     _ = r_args^
     _ = acc_shard^
     _ = acc_orig^
+    _ = pair_b^
+    _ = pair_a^
+    _ = backend^
+
+
+def test_tls_reload_handle_wait_free_counters() raises:
+    """P2-16a: verifies `TlsReloadHandle` wait-free atomic counters & live sharing with `TlsAcceptor`.
+    """
+    var backend = OpenSsl3Backend()
+    var pair_a = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var pair_b = CertKeyPair.from_pem_bytes(
+        ALT_CERT_PEM.as_bytes(),
+        ALT_KEY_PEM.as_bytes(),
+        Optional(backend.copy()),
+    )
+    var acc = TlsAcceptor(
+        TlsServerConfig(
+            pair_a.copy(),
+            enable_tickets=True,
+            tls_config=TlsConfig(enable_stats=True),
+        ),
+        backend=Optional(backend.copy()),
+    )
+    var h1 = acc.reload_handle()
+    var h2 = TlsReloadHandle.from_acceptor(acc)
+
+    assert_equal(h1.reload_count(), UInt64(0))
+    assert_equal(h1.ticket_rotation_count(), UInt64(0))
+    assert_equal(h1.total_reloads(), UInt64(0))
+    assert_equal(h1.ticket_ring_total_keys(), 1)
+    assert_equal(h2.stats().handshakes_completed, UInt64(0))
+
+    var entries = List[SniEntry]()
+    entries.append(SniEntry("api.perno.test", pair_b.copy()))
+    h1.reload(TlsServerConfig(pair_a.copy(), sni_entries=entries^))
+    assert_equal(h1.reload_count(), UInt64(1))
+    assert_equal(h2.reload_count(), UInt64(1))
+    assert_equal(acc.reload_count(), UInt64(1))
+    assert_equal(h1.ticket_rotation_count(), UInt64(0))
+    assert_equal(h1.total_reloads(), UInt64(1))
+
+    h2.rotate_ticket_keys_random()
+    var k = TicketKey.generate(backend)
+    h1.rotate_ticket_keys(k^)
+    assert_equal(h1.reload_count(), UInt64(1))
+    assert_equal(h1.ticket_rotation_count(), UInt64(2))
+    assert_equal(h2.ticket_rotation_count(), UInt64(2))
+    assert_equal(h1.total_reloads(), UInt64(3))
+    assert_equal(h1.ticket_ring_total_keys(), 3)
+    assert_equal(acc.ticket_ring_total_keys(), 3)
+
+    _ = h2^
+    _ = h1^
+    _ = acc^
     _ = pair_b^
     _ = pair_a^
     _ = backend^

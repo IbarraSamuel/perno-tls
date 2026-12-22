@@ -36,6 +36,7 @@ from std.sys import CompilationTarget, align_of, argv, inlined_assembly, size_of
 
 from perno_tls.error import (
     TlsError,
+    TlsLastError,
     drain_openssl_error_queue,
     format_openssl_error_string,
 )
@@ -45,15 +46,15 @@ from perno_tls.error import (
 # C-ABI Pointer Aliases
 # ===-----------------------------------------------------------------------===#
 
-comptime Opaque = MutOpaquePointer[MutUntrackedOrigin]
-comptime ImmOpaque = ImmOpaquePointer[ImmUntrackedOrigin]
+comptime Opaque = MutOpaquePointer[MutUnsafeUntrackedOrigin]
+comptime ImmOpaque = ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
 comptime OpaqueOpt = Optional[Opaque]
 comptime ImmOpaqueOpt = Optional[ImmOpaque]
-comptime CStr = CStringSpan[ImmUntrackedOrigin]
+comptime CStr = CStringSpan[ImmUnsafeUntrackedOrigin]
 comptime CStrOpt = Optional[CStr]
-comptime BytePtr = MutPointer[UInt8, MutUntrackedOrigin]
-comptime ImmBytePtr = ImmPointer[UInt8, ImmUntrackedOrigin]
-comptime CharPtr = MutPointer[c_char, MutUntrackedOrigin]
+comptime BytePtr = MutPointer[UInt8, MutUnsafeUntrackedOrigin]
+comptime ImmBytePtr = ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
+comptime CharPtr = MutPointer[c_char, MutUnsafeUntrackedOrigin]
 
 
 # ===-----------------------------------------------------------------------===#
@@ -87,6 +88,8 @@ comptime SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55
 comptime SSL_CTRL_SET_TLSEXT_TICKET_KEYS: c_int = 59
 comptime SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB: c_int = 63
 comptime SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG: c_int = 64
+comptime SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE: c_int = 65
+comptime SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP: c_int = 70
 comptime SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP: c_int = 71
 comptime SSL_CTRL_CLEAR_MODE: c_int = 78
 comptime SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123
@@ -139,6 +142,7 @@ comptime SSL_TLSEXT_ERR_ALERT_WARNING: c_int = 1
 comptime SSL_TLSEXT_ERR_ALERT_FATAL: c_int = 2
 comptime SSL_TLSEXT_ERR_NOACK: c_int = 3
 comptime TLSEXT_NAMETYPE_host_name: c_int = 0
+comptime TLSEXT_STATUSTYPE_ocsp: c_long = 1
 comptime SSL_AD_UNRECOGNIZED_NAME: c_int = 112
 
 # X509_NAME_print_ex flags (x509.h / asn1.h)
@@ -179,6 +183,7 @@ struct OsslParam(Copyable, Defaultable, Movable):
 
     @inline(.always)
     def __init__(out self):
+        _verify_openssl_abi_comptime()
         self.key = None
         self.data_type = OSSL_PARAM_END
         self.data = None
@@ -186,10 +191,24 @@ struct OsslParam(Copyable, Defaultable, Movable):
         self.return_size = 0
 
 
-def verify_openssl_abi() raises:
-    """Validates C-ABI struct sizes/alignments and constant invariants."""
+@inline(.always)
+def _verify_openssl_abi_comptime():
+    """Compile-time C-ABI layout and OpenSSL 3.x constant invariants."""
     comptime assert size_of[OsslParam]() == 40
     comptime assert align_of[OsslParam]() == 8
+    comptime assert size_of[TlsError]() == 4
+    comptime assert size_of[TlsLastError]() == 16
+    comptime assert TLS1_2_VERSION == 0x0303
+    comptime assert TLS1_3_VERSION == 0x0304
+    comptime assert SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE == 65
+    comptime assert SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP == 70
+    comptime assert SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP == 71
+    comptime assert TLSEXT_STATUSTYPE_ocsp == 1
+
+
+def verify_openssl_abi() raises:
+    """Validates C-ABI struct sizes/alignments and constant invariants."""
+    _verify_openssl_abi_comptime()
 
 
 # ===-----------------------------------------------------------------------===#
@@ -208,12 +227,16 @@ def _pin_lib(ref lib: OpenSslLib):
 
 
 @inline(.never)
-def _ex_init_lock_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+def _ex_init_lock_slot() -> (
+    MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
+):
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_ex_init_lock"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -222,13 +245,17 @@ def _ex_init_lock_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
 
 
 @inline(.never)
-def _ssl_ctx_ex_idx_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+def _ssl_ctx_ex_idx_slot() -> (
+    MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
+):
     """Stores `(ssl_ctx_ex_idx + 1)` so `0` denotes uninitialized."""
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_ssl_ctx_ex_idx"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -237,13 +264,15 @@ def _ssl_ctx_ex_idx_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
 
 
 @inline(.never)
-def _ssl_ex_idx_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+def _ssl_ex_idx_slot() -> MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]:
     """Stores `(ssl_ex_idx + 1)` so `0` denotes uninitialized."""
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_ssl_ex_idx"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -347,7 +376,6 @@ comptime FnOsslLibCtxFree = def(Opaque) thin abi("C") -> None
 comptime FnTlsMethod = def() thin abi("C") -> OpaqueOpt
 comptime FnSslCtxNewEx = def(Opaque, CStrOpt, Opaque) thin abi("C") -> OpaqueOpt
 comptime FnSslCtxFree = def(Opaque) thin abi("C") -> None
-comptime FnSslCtxUpRef = def(Opaque) thin abi("C") -> c_int
 comptime FnSslCtxCtrl = def(Opaque, c_int, c_long, OpaqueOpt) thin abi(
     "C"
 ) -> c_long
@@ -358,8 +386,6 @@ comptime FnSslCtrl = def(Opaque, c_int, c_long, OpaqueOpt) thin abi(
     "C"
 ) -> c_long
 comptime FnSslCtxSetOptions = def(Opaque, UInt64) thin abi("C") -> UInt64
-comptime FnSslCtxClearOptions = def(Opaque, UInt64) thin abi("C") -> UInt64
-comptime FnSslSetOptions = def(Opaque, UInt64) thin abi("C") -> UInt64
 comptime FnSslCtxSetStr = def(Opaque, CStr) thin abi("C") -> c_int
 comptime FnSslCtxUnaryInt = def(Opaque) thin abi("C") -> c_int
 comptime FnSslCtxSetVerify = def(Opaque, c_int, OpaqueOpt) thin abi("C") -> None
@@ -373,8 +399,8 @@ comptime FnSslCtxSetAlpnSelectCb = def(Opaque, OpaqueOpt, OpaqueOpt) thin abi(
 ) -> None
 comptime FnSslGet0AlpnSelected = def(
     Opaque,
-    MutPointer[ImmBytePtr, MutUntrackedOrigin],
-    MutPointer[c_uint, MutUntrackedOrigin],
+    MutPointer[ImmBytePtr, MutUnsafeUntrackedOrigin],
+    MutPointer[c_uint, MutUnsafeUntrackedOrigin],
 ) thin abi("C") -> None
 comptime FnSslCtxSetTicketKeyEvpCb = def(Opaque, OpaqueOpt) thin abi(
     "C"
@@ -399,9 +425,8 @@ comptime FnSslRead = def(Opaque, Opaque, c_int) thin abi("C") -> c_int
 comptime FnSslWrite = def(Opaque, ImmOpaque, c_int) thin abi("C") -> c_int
 comptime FnSslGetError = def(Opaque, c_int) thin abi("C") -> c_int
 comptime FnSslGetVerifyResult = def(Opaque) thin abi("C") -> c_long
-comptime FnSslGet1PeerCertificate = def(Opaque) thin abi("C") -> OpaqueOpt
+comptime FnSslGetPeerCertificate = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnSslGetPeerCertChain = def(Opaque) thin abi("C") -> OpaqueOpt
-comptime FnSslGet0VerifiedChain = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnSslGetServername = def(Opaque, c_int) thin abi("C") -> CStrOpt
 comptime FnSslGet1Session = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnSslSetSession = def(Opaque, Opaque) thin abi("C") -> c_int
@@ -410,12 +435,11 @@ comptime FnSslSessionFree = def(Opaque) thin abi("C") -> None
 comptime FnSslGetCurrentCipher = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnSslCipherGetName = def(Opaque) thin abi("C") -> CStrOpt
 comptime FnSslKeyUpdate = def(Opaque, c_int) thin abi("C") -> c_int
-comptime FnSslSetShutdown = def(Opaque, c_int) thin abi("C") -> None
 
 comptime FnBioNewBioPair = def(
-    MutPointer[OpaqueOpt, MutUntrackedOrigin],
+    MutPointer[OpaqueOpt, MutUnsafeUntrackedOrigin],
     c_size_t,
-    MutPointer[OpaqueOpt, MutUntrackedOrigin],
+    MutPointer[OpaqueOpt, MutUnsafeUntrackedOrigin],
     c_size_t,
 ) thin abi("C") -> c_int
 comptime FnBioSMem = def() thin abi("C") -> OpaqueOpt
@@ -426,10 +450,10 @@ comptime FnBioCtrl = def(Opaque, c_int, c_long, OpaqueOpt) thin abi(
     "C"
 ) -> c_long
 comptime FnBioNrw0 = def(
-    Opaque, MutPointer[Optional[BytePtr], MutUntrackedOrigin]
+    Opaque, MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin]
 ) thin abi("C") -> c_int
 comptime FnBioNrw = def(
-    Opaque, MutPointer[Optional[BytePtr], MutUntrackedOrigin], c_int
+    Opaque, MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin], c_int
 ) thin abi("C") -> c_int
 comptime FnBioSize = def(Opaque) thin abi("C") -> c_size_t
 
@@ -447,29 +471,27 @@ comptime FnOpensslSkNum = def(Opaque) thin abi("C") -> c_int
 comptime FnOpensslSkValue = def(Opaque, c_int) thin abi("C") -> OpaqueOpt
 comptime FnX509ObjectGet0X509 = def(Opaque) thin abi("C") -> OpaqueOpt
 comptime FnX509CheckPurpose = def(Opaque, c_int, c_int) thin abi("C") -> c_int
+comptime FnX509CheckPrivateKey = def(Opaque, Opaque) thin abi("C") -> c_int
 comptime FnX509NameHash = def(Opaque) thin abi("C") -> c_ulong
 comptime FnX509Free = def(Opaque) thin abi("C") -> None
 comptime FnX509UpRef = def(Opaque) thin abi("C") -> c_int
 comptime FnI2dX509 = def(
-    Opaque, MutPointer[Optional[BytePtr], MutUntrackedOrigin]
+    Opaque, MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin]
 ) thin abi("C") -> c_int
 comptime FnI2dSslSession = def(
-    Opaque, Optional[MutPointer[Optional[BytePtr], MutUntrackedOrigin]]
+    Opaque, Optional[MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin]]
 ) thin abi("C") -> c_int
 comptime FnD2iObj = def(
-    OpaqueOpt, MutPointer[ImmBytePtr, MutUntrackedOrigin], c_long
+    OpaqueOpt, MutPointer[ImmBytePtr, MutUnsafeUntrackedOrigin], c_long
 ) thin abi("C") -> OpaqueOpt
 comptime FnD2iAutoPrivateKeyEx = def(
     OpaqueOpt,
-    MutPointer[ImmBytePtr, MutUntrackedOrigin],
+    MutPointer[ImmBytePtr, MutUnsafeUntrackedOrigin],
     c_long,
     Opaque,
     CStrOpt,
 ) thin abi("C") -> OpaqueOpt
 comptime FnX509GetName = def(Opaque) thin abi("C") -> OpaqueOpt
-comptime FnX509NameOneline = def(Opaque, Optional[CharPtr], c_int) thin abi(
-    "C"
-) -> CStrOpt
 comptime FnX509NamePrintEx = def(Opaque, Opaque, c_int, c_ulong) thin abi(
     "C"
 ) -> c_int
@@ -483,8 +505,6 @@ comptime FnEvpPkeyFree = def(Opaque) thin abi("C") -> None
 comptime FnEvpPkeyUpRef = def(Opaque) thin abi("C") -> c_int
 
 comptime FnEvpAes256Cbc = def() thin abi("C") -> OpaqueOpt
-comptime FnEvpCipherCtxNew = def() thin abi("C") -> OpaqueOpt
-comptime FnEvpCipherCtxFree = def(Opaque) thin abi("C") -> None
 comptime FnEvpCipherInitEx = def(
     Opaque,
     OpaqueOpt,
@@ -492,37 +512,17 @@ comptime FnEvpCipherInitEx = def(
     Optional[ImmBytePtr],
     Optional[ImmBytePtr],
 ) thin abi("C") -> c_int
-comptime FnEvpCipherUpdate = def(
-    Opaque, BytePtr, MutPointer[c_int, MutUntrackedOrigin], ImmBytePtr, c_int
-) thin abi("C") -> c_int
-comptime FnEvpCipherFinalEx = def(
-    Opaque, BytePtr, MutPointer[c_int, MutUntrackedOrigin]
-) thin abi("C") -> c_int
-comptime FnEvpMacFetch = def(Opaque, CStr, CStrOpt) thin abi("C") -> OpaqueOpt
-comptime FnEvpMacFree = def(Opaque) thin abi("C") -> None
-comptime FnEvpMacCtxNew = def(Opaque) thin abi("C") -> OpaqueOpt
-comptime FnEvpMacCtxFree = def(Opaque) thin abi("C") -> None
 comptime FnEvpMacInit = def(
     Opaque,
     Optional[ImmBytePtr],
     c_size_t,
-    Optional[ImmPointer[OsslParam, ImmUntrackedOrigin]],
-) thin abi("C") -> c_int
-comptime FnEvpMacUpdate = def(Opaque, ImmBytePtr, c_size_t) thin abi(
-    "C"
-) -> c_int
-comptime FnEvpMacFinal = def(
-    Opaque,
-    Optional[BytePtr],
-    MutPointer[c_size_t, MutUntrackedOrigin],
-    c_size_t,
+    Optional[ImmPointer[OsslParam, ImmUnsafeUntrackedOrigin]],
 ) thin abi("C") -> c_int
 
 comptime FnRandBytesEx = def(Opaque, BytePtr, c_size_t, c_uint) thin abi(
     "C"
 ) -> c_int
 comptime FnErrGetError = def() thin abi("C") -> c_ulong
-comptime FnErrClearError = def() thin abi("C") -> None
 comptime FnErrErrorStringN = def(c_ulong, CharPtr, c_size_t) thin abi(
     "C"
 ) -> None
@@ -565,7 +565,6 @@ struct OpenSslLib(Deinitable, Movable):
     var _bio_nwrite0: FnBioNrw0
     var _bio_nwrite: FnBioNrw
     var _bio_ctrl_pending: FnBioSize
-    var _bio_ctrl_wpending: FnBioSize
     var _bio_ctrl_get_write_guarantee: FnBioSize
     var _bio_ctrl_get_read_request: FnBioSize
     var _x509_verify_param_set_time: FnX509VerifyParamSetTime
@@ -578,42 +577,27 @@ struct OpenSslLib(Deinitable, Movable):
     var _openssl_sk_value: FnOpensslSkValue
     var _x509_object_get0_x509: FnX509ObjectGet0X509
     var _x509_check_purpose: FnX509CheckPurpose
+    var _x509_check_private_key: FnX509CheckPrivateKey
     var _x509_subject_name_hash: FnX509NameHash
     var _x509_issuer_name_hash: FnX509NameHash
     var _x509_free: FnX509Free
     var _x509_up_ref: FnX509UpRef
     var _i2d_x509: FnI2dX509
     var _d2i_x509: FnD2iObj
-    var _d2i_auto_private_key: FnD2iObj
     var _d2i_auto_private_key_ex: FnD2iAutoPrivateKeyEx
     var _x509_get_subject_name: FnX509GetName
     var _x509_get_issuer_name: FnX509GetName
-    var _x509_name_oneline: FnX509NameOneline
     var _x509_name_print_ex: FnX509NamePrintEx
     var _pem_read_bio_x509: FnPemReadBio
-    var _pem_read_bio_private_key: FnPemReadBio
     var _pem_read_bio_private_key_ex: FnPemReadBioEx
     var _evp_pkey_free: FnEvpPkeyFree
     var _evp_pkey_up_ref: FnEvpPkeyUpRef
     var _evp_aes_256_cbc: FnEvpAes256Cbc
-    var _evp_cipher_ctx_new: FnEvpCipherCtxNew
-    var _evp_cipher_ctx_free: FnEvpCipherCtxFree
     var _evp_encrypt_init_ex: FnEvpCipherInitEx
-    var _evp_encrypt_update: FnEvpCipherUpdate
-    var _evp_encrypt_final_ex: FnEvpCipherFinalEx
     var _evp_decrypt_init_ex: FnEvpCipherInitEx
-    var _evp_decrypt_update: FnEvpCipherUpdate
-    var _evp_decrypt_final_ex: FnEvpCipherFinalEx
-    var _evp_mac_fetch: FnEvpMacFetch
-    var _evp_mac_free: FnEvpMacFree
-    var _evp_mac_ctx_new: FnEvpMacCtxNew
-    var _evp_mac_ctx_free: FnEvpMacCtxFree
     var _evp_mac_init: FnEvpMacInit
-    var _evp_mac_update: FnEvpMacUpdate
-    var _evp_mac_final: FnEvpMacFinal
     var _rand_bytes_ex: FnRandBytesEx
     var _err_get_error: FnErrGetError
-    var _err_clear_error: FnErrClearError
     var _err_error_string_n: FnErrErrorStringN
     var _crypto_malloc: FnCryptoMalloc
     var _crypto_free: FnCryptoFree
@@ -621,18 +605,14 @@ struct OpenSslLib(Deinitable, Movable):
 
     # Cached libssl function pointers
     var _openssl_init_ssl: FnOpensslInitSsl
-    var _tls_method: FnTlsMethod
     var _tls_server_method: FnTlsMethod
     var _tls_client_method: FnTlsMethod
     var _ssl_ctx_new_ex: FnSslCtxNewEx
     var _ssl_ctx_free: FnSslCtxFree
-    var _ssl_ctx_up_ref: FnSslCtxUpRef
     var _ssl_ctx_ctrl: FnSslCtxCtrl
     var _ssl_ctx_callback_ctrl: FnSslCtxCallbackCtrl
     var _ssl_ctrl: FnSslCtrl
     var _ssl_ctx_set_options: FnSslCtxSetOptions
-    var _ssl_ctx_clear_options: FnSslCtxClearOptions
-    var _ssl_set_options: FnSslSetOptions
     var _ssl_ctx_set_cipher_list: FnSslCtxSetStr
     var _ssl_ctx_set_ciphersuites: FnSslCtxSetStr
     var _ssl_ctx_set_default_verify_paths: FnSslCtxUnaryInt
@@ -644,7 +624,6 @@ struct OpenSslLib(Deinitable, Movable):
     var _ssl_ctx_use_private_key: FnSslCtxUseObj
     var _ssl_ctx_check_private_key: FnSslCtxUnaryInt
     var _ssl_ctx_set_alpn_protos: FnSslSetAlpnProtos
-    var _ssl_set_alpn_protos: FnSslSetAlpnProtos
     var _ssl_ctx_set_alpn_select_cb: FnSslCtxSetAlpnSelectCb
     var _ssl_get0_alpn_selected: FnSslGet0AlpnSelected
     var _ssl_ctx_set_tlsext_ticket_key_evp_cb: FnSslCtxSetTicketKeyEvpCb
@@ -655,7 +634,6 @@ struct OpenSslLib(Deinitable, Movable):
     var _ssl_set_ex_data: FnSslSetExData
     var _ssl_get_ex_data: FnSslGetExData
     var _ssl_ctx_sess_set_new_cb: FnSslCtxSetCallbackOpt
-    var _ssl_ctx_sess_set_remove_cb: FnSslCtxSetCallbackOpt
     var _ssl_get_ssl_ctx: FnSslGetSslCtx
     var _ssl_ctx_get0_param: FnSslGet0Param
     var _ssl_get0_param: FnSslGet0Param
@@ -671,9 +649,9 @@ struct OpenSslLib(Deinitable, Movable):
     var _ssl_shutdown: FnSslUnaryInt
     var _ssl_get_error: FnSslGetError
     var _ssl_get_verify_result: FnSslGetVerifyResult
-    var _ssl_get1_peer_certificate: FnSslGet1PeerCertificate
+    var _ssl_get0_peer_certificate: FnSslGetPeerCertificate
+    var _ssl_get1_peer_certificate: FnSslGetPeerCertificate
     var _ssl_get_peer_cert_chain: FnSslGetPeerCertChain
-    var _ssl_get0_verified_chain: FnSslGet0VerifiedChain
     var _ssl_get_servername: FnSslGetServername
     var _ssl_session_reused: FnSslUnaryInt
     var _ssl_get1_session: FnSslGet1Session
@@ -686,7 +664,6 @@ struct OpenSslLib(Deinitable, Movable):
     var _ssl_cipher_get_name: FnSslCipherGetName
     var _ssl_version: FnSslUnaryInt
     var _ssl_key_update: FnSslKeyUpdate
-    var _ssl_set_shutdown: FnSslSetShutdown
     var _ssl_get_shutdown: FnSslUnaryInt
 
     def __init__(out self) raises TlsError:
@@ -694,6 +671,7 @@ struct OpenSslLib(Deinitable, Movable):
         caches all C-ABI symbols, allocates an explicit `OSSL_LIB_CTX`, and
         initializes process-wide ex-data indices once.
         """
+        _verify_openssl_abi_comptime()
         var crypto_dl = _open_dl_with_search(
             CRYPTO_SONAME, RTLD.NOW | RTLD.GLOBAL
         )
@@ -738,9 +716,6 @@ struct OpenSslLib(Deinitable, Movable):
         self._bio_ctrl_pending = _resolve_sym[FnBioSize](
             crypto_dl, "BIO_ctrl_pending"
         )
-        self._bio_ctrl_wpending = _resolve_sym[FnBioSize](
-            crypto_dl, "BIO_ctrl_wpending"
-        )
         self._bio_ctrl_get_write_guarantee = _resolve_sym[FnBioSize](
             crypto_dl, "BIO_ctrl_get_write_guarantee"
         )
@@ -777,6 +752,9 @@ struct OpenSslLib(Deinitable, Movable):
         self._x509_check_purpose = _resolve_sym[FnX509CheckPurpose](
             crypto_dl, "X509_check_purpose"
         )
+        self._x509_check_private_key = _resolve_sym[FnX509CheckPrivateKey](
+            crypto_dl, "X509_check_private_key"
+        )
         self._x509_subject_name_hash = _resolve_sym[FnX509NameHash](
             crypto_dl, "X509_subject_name_hash"
         )
@@ -787,9 +765,6 @@ struct OpenSslLib(Deinitable, Movable):
         self._x509_up_ref = _resolve_sym[FnX509UpRef](crypto_dl, "X509_up_ref")
         self._i2d_x509 = _resolve_sym[FnI2dX509](crypto_dl, "i2d_X509")
         self._d2i_x509 = _resolve_sym[FnD2iObj](crypto_dl, "d2i_X509")
-        self._d2i_auto_private_key = _resolve_sym[FnD2iObj](
-            crypto_dl, "d2i_AutoPrivateKey"
-        )
         self._d2i_auto_private_key_ex = _resolve_sym[FnD2iAutoPrivateKeyEx](
             crypto_dl, "d2i_AutoPrivateKey_ex"
         )
@@ -799,17 +774,11 @@ struct OpenSslLib(Deinitable, Movable):
         self._x509_get_issuer_name = _resolve_sym[FnX509GetName](
             crypto_dl, "X509_get_issuer_name"
         )
-        self._x509_name_oneline = _resolve_sym[FnX509NameOneline](
-            crypto_dl, "X509_NAME_oneline"
-        )
         self._x509_name_print_ex = _resolve_sym[FnX509NamePrintEx](
             crypto_dl, "X509_NAME_print_ex"
         )
         self._pem_read_bio_x509 = _resolve_sym[FnPemReadBio](
             crypto_dl, "PEM_read_bio_X509"
-        )
-        self._pem_read_bio_private_key = _resolve_sym[FnPemReadBio](
-            crypto_dl, "PEM_read_bio_PrivateKey"
         )
         self._pem_read_bio_private_key_ex = _resolve_sym[FnPemReadBioEx](
             crypto_dl, "PEM_read_bio_PrivateKey_ex"
@@ -823,59 +792,20 @@ struct OpenSslLib(Deinitable, Movable):
         self._evp_aes_256_cbc = _resolve_sym[FnEvpAes256Cbc](
             crypto_dl, "EVP_aes_256_cbc"
         )
-        self._evp_cipher_ctx_new = _resolve_sym[FnEvpCipherCtxNew](
-            crypto_dl, "EVP_CIPHER_CTX_new"
-        )
-        self._evp_cipher_ctx_free = _resolve_sym[FnEvpCipherCtxFree](
-            crypto_dl, "EVP_CIPHER_CTX_free"
-        )
         self._evp_encrypt_init_ex = _resolve_sym[FnEvpCipherInitEx](
             crypto_dl, "EVP_EncryptInit_ex"
-        )
-        self._evp_encrypt_update = _resolve_sym[FnEvpCipherUpdate](
-            crypto_dl, "EVP_EncryptUpdate"
-        )
-        self._evp_encrypt_final_ex = _resolve_sym[FnEvpCipherFinalEx](
-            crypto_dl, "EVP_EncryptFinal_ex"
         )
         self._evp_decrypt_init_ex = _resolve_sym[FnEvpCipherInitEx](
             crypto_dl, "EVP_DecryptInit_ex"
         )
-        self._evp_decrypt_update = _resolve_sym[FnEvpCipherUpdate](
-            crypto_dl, "EVP_DecryptUpdate"
-        )
-        self._evp_decrypt_final_ex = _resolve_sym[FnEvpCipherFinalEx](
-            crypto_dl, "EVP_DecryptFinal_ex"
-        )
-        self._evp_mac_fetch = _resolve_sym[FnEvpMacFetch](
-            crypto_dl, "EVP_MAC_fetch"
-        )
-        self._evp_mac_free = _resolve_sym[FnEvpMacFree](
-            crypto_dl, "EVP_MAC_free"
-        )
-        self._evp_mac_ctx_new = _resolve_sym[FnEvpMacCtxNew](
-            crypto_dl, "EVP_MAC_CTX_new"
-        )
-        self._evp_mac_ctx_free = _resolve_sym[FnEvpMacCtxFree](
-            crypto_dl, "EVP_MAC_CTX_free"
-        )
         self._evp_mac_init = _resolve_sym[FnEvpMacInit](
             crypto_dl, "EVP_MAC_init"
-        )
-        self._evp_mac_update = _resolve_sym[FnEvpMacUpdate](
-            crypto_dl, "EVP_MAC_update"
-        )
-        self._evp_mac_final = _resolve_sym[FnEvpMacFinal](
-            crypto_dl, "EVP_MAC_final"
         )
         self._rand_bytes_ex = _resolve_sym[FnRandBytesEx](
             crypto_dl, "RAND_bytes_ex"
         )
         self._err_get_error = _resolve_sym[FnErrGetError](
             crypto_dl, "ERR_get_error"
-        )
-        self._err_clear_error = _resolve_sym[FnErrClearError](
-            crypto_dl, "ERR_clear_error"
         )
         self._err_error_string_n = _resolve_sym[FnErrErrorStringN](
             crypto_dl, "ERR_error_string_n"
@@ -889,7 +819,6 @@ struct OpenSslLib(Deinitable, Movable):
         )
 
         self._openssl_init_ssl = init_ssl_fn
-        self._tls_method = _resolve_sym[FnTlsMethod](ssl_dl, "TLS_method")
         self._tls_server_method = _resolve_sym[FnTlsMethod](
             ssl_dl, "TLS_server_method"
         )
@@ -900,9 +829,6 @@ struct OpenSslLib(Deinitable, Movable):
             ssl_dl, "SSL_CTX_new_ex"
         )
         self._ssl_ctx_free = _resolve_sym[FnSslCtxFree](ssl_dl, "SSL_CTX_free")
-        self._ssl_ctx_up_ref = _resolve_sym[FnSslCtxUpRef](
-            ssl_dl, "SSL_CTX_up_ref"
-        )
         self._ssl_ctx_ctrl = _resolve_sym[FnSslCtxCtrl](ssl_dl, "SSL_CTX_ctrl")
         self._ssl_ctx_callback_ctrl = _resolve_sym[FnSslCtxCallbackCtrl](
             ssl_dl, "SSL_CTX_callback_ctrl"
@@ -910,12 +836,6 @@ struct OpenSslLib(Deinitable, Movable):
         self._ssl_ctrl = _resolve_sym[FnSslCtrl](ssl_dl, "SSL_ctrl")
         self._ssl_ctx_set_options = _resolve_sym[FnSslCtxSetOptions](
             ssl_dl, "SSL_CTX_set_options"
-        )
-        self._ssl_ctx_clear_options = _resolve_sym[FnSslCtxClearOptions](
-            ssl_dl, "SSL_CTX_clear_options"
-        )
-        self._ssl_set_options = _resolve_sym[FnSslSetOptions](
-            ssl_dl, "SSL_set_options"
         )
         self._ssl_ctx_set_cipher_list = _resolve_sym[FnSslCtxSetStr](
             ssl_dl, "SSL_CTX_set_cipher_list"
@@ -950,9 +870,6 @@ struct OpenSslLib(Deinitable, Movable):
         self._ssl_ctx_set_alpn_protos = _resolve_sym[FnSslSetAlpnProtos](
             ssl_dl, "SSL_CTX_set_alpn_protos"
         )
-        self._ssl_set_alpn_protos = _resolve_sym[FnSslSetAlpnProtos](
-            ssl_dl, "SSL_set_alpn_protos"
-        )
         self._ssl_ctx_set_alpn_select_cb = _resolve_sym[
             FnSslCtxSetAlpnSelectCb
         ](ssl_dl, "SSL_CTX_set_alpn_select_cb")
@@ -982,9 +899,6 @@ struct OpenSslLib(Deinitable, Movable):
         )
         self._ssl_ctx_sess_set_new_cb = _resolve_sym[FnSslCtxSetCallbackOpt](
             ssl_dl, "SSL_CTX_sess_set_new_cb"
-        )
-        self._ssl_ctx_sess_set_remove_cb = _resolve_sym[FnSslCtxSetCallbackOpt](
-            ssl_dl, "SSL_CTX_sess_set_remove_cb"
         )
         self._ssl_get_ssl_ctx = _resolve_sym[FnSslGetSslCtx](
             ssl_dl, "SSL_get_SSL_CTX"
@@ -1019,14 +933,14 @@ struct OpenSslLib(Deinitable, Movable):
         self._ssl_get_verify_result = _resolve_sym[FnSslGetVerifyResult](
             ssl_dl, "SSL_get_verify_result"
         )
-        self._ssl_get1_peer_certificate = _resolve_sym[
-            FnSslGet1PeerCertificate
-        ](ssl_dl, "SSL_get1_peer_certificate")
+        self._ssl_get0_peer_certificate = _resolve_sym[FnSslGetPeerCertificate](
+            ssl_dl, "SSL_get0_peer_certificate"
+        )
+        self._ssl_get1_peer_certificate = _resolve_sym[FnSslGetPeerCertificate](
+            ssl_dl, "SSL_get1_peer_certificate"
+        )
         self._ssl_get_peer_cert_chain = _resolve_sym[FnSslGetPeerCertChain](
             ssl_dl, "SSL_get_peer_cert_chain"
-        )
-        self._ssl_get0_verified_chain = _resolve_sym[FnSslGet0VerifiedChain](
-            ssl_dl, "SSL_get0_verified_chain"
         )
         self._ssl_get_servername = _resolve_sym[FnSslGetServername](
             ssl_dl, "SSL_get_servername"
@@ -1061,9 +975,6 @@ struct OpenSslLib(Deinitable, Movable):
         self._ssl_version = _resolve_sym[FnSslUnaryInt](ssl_dl, "SSL_version")
         self._ssl_key_update = _resolve_sym[FnSslKeyUpdate](
             ssl_dl, "SSL_key_update"
-        )
-        self._ssl_set_shutdown = _resolve_sym[FnSslSetShutdown](
-            ssl_dl, "SSL_set_shutdown"
         )
         self._ssl_get_shutdown = _resolve_sym[FnSslUnaryInt](
             ssl_dl, "SSL_get_shutdown"
@@ -1155,17 +1066,6 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
-    def err_clear_error(self):
-        self._err_clear_error()
-        _pin_lib(self)
-
-    @inline(.always)
-    def pop_error(self) -> UInt64:
-        var r = UInt64(self._err_get_error())
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
     def drain_errors(self) -> UInt64:
         """Synchronously drains OpenSSL's thread-local error queue (`LD-5`)."""
         var r = drain_openssl_error_queue(self._err_get_error)
@@ -1185,9 +1085,9 @@ struct OpenSslLib(Deinitable, Movable):
     @inline(.always)
     def bio_new_bio_pair(
         self,
-        bio1: MutPointer[OpaqueOpt, MutUntrackedOrigin],
+        bio1: MutPointer[OpaqueOpt, MutUnsafeUntrackedOrigin],
         writebuf1: c_size_t,
-        bio2: MutPointer[OpaqueOpt, MutUntrackedOrigin],
+        bio2: MutPointer[OpaqueOpt, MutUnsafeUntrackedOrigin],
         writebuf2: c_size_t,
     ) -> c_int:
         var r = self._bio_new_bio_pair(bio1, writebuf1, bio2, writebuf2)
@@ -1230,7 +1130,7 @@ struct OpenSslLib(Deinitable, Movable):
     def bio_nread0(
         self,
         bio: Opaque,
-        buf: MutPointer[Optional[BytePtr], MutUntrackedOrigin],
+        buf: MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin],
     ) -> c_int:
         var r = self._bio_nread0(bio, buf)
         _pin_lib(self)
@@ -1240,7 +1140,7 @@ struct OpenSslLib(Deinitable, Movable):
     def bio_nread(
         self,
         bio: Opaque,
-        buf: MutPointer[Optional[BytePtr], MutUntrackedOrigin],
+        buf: MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin],
         num: c_int,
     ) -> c_int:
         var r = self._bio_nread(bio, buf, num)
@@ -1251,7 +1151,7 @@ struct OpenSslLib(Deinitable, Movable):
     def bio_nwrite0(
         self,
         bio: Opaque,
-        buf: MutPointer[Optional[BytePtr], MutUntrackedOrigin],
+        buf: MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin],
     ) -> c_int:
         var r = self._bio_nwrite0(bio, buf)
         _pin_lib(self)
@@ -1261,7 +1161,7 @@ struct OpenSslLib(Deinitable, Movable):
     def bio_nwrite(
         self,
         bio: Opaque,
-        buf: MutPointer[Optional[BytePtr], MutUntrackedOrigin],
+        buf: MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin],
         num: c_int,
     ) -> c_int:
         var r = self._bio_nwrite(bio, buf, num)
@@ -1271,12 +1171,6 @@ struct OpenSslLib(Deinitable, Movable):
     @inline(.always)
     def bio_ctrl_pending(self, b: Opaque) -> c_size_t:
         var r = self._bio_ctrl_pending(b)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def bio_ctrl_wpending(self, b: Opaque) -> c_size_t:
-        var r = self._bio_ctrl_wpending(b)
         _pin_lib(self)
         return r
 
@@ -1355,6 +1249,12 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
+    def x509_check_private_key(self, x: Opaque, pkey: Opaque) -> c_int:
+        var r = self._x509_check_private_key(x, pkey)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
     def x509_subject_name_hash(self, x: Opaque) -> c_ulong:
         var r = self._x509_subject_name_hash(x)
         _pin_lib(self)
@@ -1391,7 +1291,7 @@ struct OpenSslLib(Deinitable, Movable):
     def i2d_x509(
         self,
         x: Opaque,
-        out_buf: MutPointer[Optional[BytePtr], MutUntrackedOrigin],
+        out_buf: MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin],
     ) -> c_int:
         var r = self._i2d_x509(x, out_buf)
         _pin_lib(self)
@@ -1401,7 +1301,7 @@ struct OpenSslLib(Deinitable, Movable):
     def d2i_x509(
         self,
         px: OpaqueOpt,
-        in_buf: MutPointer[ImmBytePtr, MutUntrackedOrigin],
+        in_buf: MutPointer[ImmBytePtr, MutUnsafeUntrackedOrigin],
         length: c_long,
     ) -> OpaqueOpt:
         var r = self._d2i_x509(px, in_buf, length)
@@ -1409,21 +1309,10 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
-    def d2i_auto_private_key(
-        self,
-        px: OpaqueOpt,
-        in_buf: MutPointer[ImmBytePtr, MutUntrackedOrigin],
-        length: c_long,
-    ) -> OpaqueOpt:
-        var r = self._d2i_auto_private_key(px, in_buf, length)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
     def d2i_auto_private_key_ex(
         self,
         px: OpaqueOpt,
-        in_buf: MutPointer[ImmBytePtr, MutUntrackedOrigin],
+        in_buf: MutPointer[ImmBytePtr, MutUnsafeUntrackedOrigin],
         length: c_long,
         lctx: Opaque,
         propq: CStrOpt,
@@ -1445,14 +1334,6 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
-    def x509_name_oneline(
-        self, a: Opaque, buf: Optional[CharPtr], size: c_int
-    ) -> CStrOpt:
-        var r = self._x509_name_oneline(a, buf, size)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
     def x509_name_print_ex(
         self, out_bio: Opaque, nm: Opaque, indent: c_int, flags: c_ulong
     ) -> c_int:
@@ -1465,14 +1346,6 @@ struct OpenSslLib(Deinitable, Movable):
         self, bp: Opaque, x: OpaqueOpt, cb: OpaqueOpt, u: OpaqueOpt
     ) -> OpaqueOpt:
         var r = self._pem_read_bio_x509(bp, x, cb, u)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def pem_read_bio_private_key(
-        self, bp: Opaque, x: OpaqueOpt, cb: OpaqueOpt, u: OpaqueOpt
-    ) -> OpaqueOpt:
-        var r = self._pem_read_bio_private_key(bp, x, cb, u)
         _pin_lib(self)
         return r
 
@@ -1508,17 +1381,6 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
-    def evp_cipher_ctx_new(self) -> OpaqueOpt:
-        var r = self._evp_cipher_ctx_new()
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def evp_cipher_ctx_free(self, ctx: Opaque):
-        self._evp_cipher_ctx_free(ctx)
-        _pin_lib(self)
-
-    @inline(.always)
     def evp_encrypt_init_ex(
         self,
         ctx: Opaque,
@@ -1528,30 +1390,6 @@ struct OpenSslLib(Deinitable, Movable):
         iv: Optional[ImmBytePtr],
     ) -> c_int:
         var r = self._evp_encrypt_init_ex(ctx, cipher, impl, key, iv)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def evp_encrypt_update(
-        self,
-        ctx: Opaque,
-        out_buf: BytePtr,
-        outl: MutPointer[c_int, MutUntrackedOrigin],
-        inp: ImmBytePtr,
-        inl: c_int,
-    ) -> c_int:
-        var r = self._evp_encrypt_update(ctx, out_buf, outl, inp, inl)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def evp_encrypt_final_ex(
-        self,
-        ctx: Opaque,
-        out_buf: BytePtr,
-        outl: MutPointer[c_int, MutUntrackedOrigin],
-    ) -> c_int:
-        var r = self._evp_encrypt_final_ex(ctx, out_buf, outl)
         _pin_lib(self)
         return r
 
@@ -1569,82 +1407,14 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
-    def evp_decrypt_update(
-        self,
-        ctx: Opaque,
-        out_buf: BytePtr,
-        outl: MutPointer[c_int, MutUntrackedOrigin],
-        inp: ImmBytePtr,
-        inl: c_int,
-    ) -> c_int:
-        var r = self._evp_decrypt_update(ctx, out_buf, outl, inp, inl)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def evp_decrypt_final_ex(
-        self,
-        ctx: Opaque,
-        out_buf: BytePtr,
-        outl: MutPointer[c_int, MutUntrackedOrigin],
-    ) -> c_int:
-        var r = self._evp_decrypt_final_ex(ctx, out_buf, outl)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def evp_mac_fetch(
-        self, lctx: Opaque, algorithm: CStr, properties: CStrOpt
-    ) -> OpaqueOpt:
-        var r = self._evp_mac_fetch(lctx, algorithm, properties)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def evp_mac_free(self, mac: Opaque):
-        self._evp_mac_free(mac)
-        _pin_lib(self)
-
-    @inline(.always)
-    def evp_mac_ctx_new(self, mac: Opaque) -> OpaqueOpt:
-        var r = self._evp_mac_ctx_new(mac)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def evp_mac_ctx_free(self, ctx: Opaque):
-        self._evp_mac_ctx_free(ctx)
-        _pin_lib(self)
-
-    @inline(.always)
     def evp_mac_init(
         self,
         ctx: Opaque,
         key: Optional[ImmBytePtr],
         keylen: c_size_t,
-        params: Optional[ImmPointer[OsslParam, ImmUntrackedOrigin]],
+        params: Optional[ImmPointer[OsslParam, ImmUnsafeUntrackedOrigin]],
     ) -> c_int:
         var r = self._evp_mac_init(ctx, key, keylen, params)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def evp_mac_update(
-        self, ctx: Opaque, data: ImmBytePtr, datalen: c_size_t
-    ) -> c_int:
-        var r = self._evp_mac_update(ctx, data, datalen)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def evp_mac_final(
-        self,
-        ctx: Opaque,
-        out_buf: Optional[BytePtr],
-        outl: MutPointer[c_size_t, MutUntrackedOrigin],
-        outsize: c_size_t,
-    ) -> c_int:
-        var r = self._evp_mac_final(ctx, out_buf, outl, outsize)
         _pin_lib(self)
         return r
 
@@ -1679,12 +1449,6 @@ struct OpenSslLib(Deinitable, Movable):
     # ===-------------------------------------------------------------------===#
 
     @inline(.always)
-    def tls_method(self) -> OpaqueOpt:
-        var r = self._tls_method()
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
     def tls_server_method(self) -> OpaqueOpt:
         var r = self._tls_server_method()
         _pin_lib(self)
@@ -1708,12 +1472,6 @@ struct OpenSslLib(Deinitable, Movable):
     def ssl_ctx_free(self, ctx: Opaque):
         self._ssl_ctx_free(ctx)
         _pin_lib(self)
-
-    @inline(.always)
-    def ssl_ctx_up_ref(self, ctx: Opaque) -> c_int:
-        var r = self._ssl_ctx_up_ref(ctx)
-        _pin_lib(self)
-        return r
 
     @inline(.always)
     def ssl_ctx_ctrl(
@@ -1742,18 +1500,6 @@ struct OpenSslLib(Deinitable, Movable):
     @inline(.always)
     def ssl_ctx_set_options(self, ctx: Opaque, op: UInt64) -> UInt64:
         var r = self._ssl_ctx_set_options(ctx, op)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def ssl_ctx_clear_options(self, ctx: Opaque, op: UInt64) -> UInt64:
-        var r = self._ssl_ctx_clear_options(ctx, op)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def ssl_set_options(self, ssl: Opaque, op: UInt64) -> UInt64:
-        var r = self._ssl_set_options(ssl, op)
         _pin_lib(self)
         return r
 
@@ -1825,14 +1571,6 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
-    def ssl_set_alpn_protos(
-        self, ssl: Opaque, protos: ImmBytePtr, length: c_uint
-    ) -> c_int:
-        var r = self._ssl_set_alpn_protos(ssl, protos, length)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
     def ssl_ctx_set_alpn_select_cb(
         self, ctx: Opaque, cb: OpaqueOpt, arg: OpaqueOpt
     ):
@@ -1843,8 +1581,8 @@ struct OpenSslLib(Deinitable, Movable):
     def ssl_get0_alpn_selected(
         self,
         ssl: Opaque,
-        data: MutPointer[ImmBytePtr, MutUntrackedOrigin],
-        length: MutPointer[c_uint, MutUntrackedOrigin],
+        data: MutPointer[ImmBytePtr, MutUnsafeUntrackedOrigin],
+        length: MutPointer[c_uint, MutUnsafeUntrackedOrigin],
     ):
         self._ssl_get0_alpn_selected(ssl, data, length)
         _pin_lib(self)
@@ -1899,11 +1637,6 @@ struct OpenSslLib(Deinitable, Movable):
     @inline(.always)
     def ssl_ctx_sess_set_new_cb(self, ctx: Opaque, cb: OpaqueOpt):
         self._ssl_ctx_sess_set_new_cb(ctx, cb)
-        _pin_lib(self)
-
-    @inline(.always)
-    def ssl_ctx_sess_set_remove_cb(self, ctx: Opaque, cb: OpaqueOpt):
-        self._ssl_ctx_sess_set_remove_cb(ctx, cb)
         _pin_lib(self)
 
     @inline(.always)
@@ -1993,6 +1726,12 @@ struct OpenSslLib(Deinitable, Movable):
         return r
 
     @inline(.always)
+    def ssl_get0_peer_certificate(self, ssl: Opaque) -> OpaqueOpt:
+        var r = self._ssl_get0_peer_certificate(ssl)
+        _pin_lib(self)
+        return r
+
+    @inline(.always)
     def ssl_get1_peer_certificate(self, ssl: Opaque) -> OpaqueOpt:
         var r = self._ssl_get1_peer_certificate(ssl)
         _pin_lib(self)
@@ -2001,12 +1740,6 @@ struct OpenSslLib(Deinitable, Movable):
     @inline(.always)
     def ssl_get_peer_cert_chain(self, ssl: Opaque) -> OpaqueOpt:
         var r = self._ssl_get_peer_cert_chain(ssl)
-        _pin_lib(self)
-        return r
-
-    @inline(.always)
-    def ssl_get0_verified_chain(self, ssl: Opaque) -> OpaqueOpt:
-        var r = self._ssl_get0_verified_chain(ssl)
         _pin_lib(self)
         return r
 
@@ -2049,7 +1782,9 @@ struct OpenSslLib(Deinitable, Movable):
     def i2d_ssl_session(
         self,
         sess: Opaque,
-        out_buf: Optional[MutPointer[Optional[BytePtr], MutUntrackedOrigin]],
+        out_buf: Optional[
+            MutPointer[Optional[BytePtr], MutUnsafeUntrackedOrigin]
+        ],
     ) -> c_int:
         var r = self._i2d_ssl_session(sess, out_buf)
         _pin_lib(self)
@@ -2059,7 +1794,7 @@ struct OpenSslLib(Deinitable, Movable):
     def d2i_ssl_session(
         self,
         ps: OpaqueOpt,
-        in_buf: MutPointer[ImmBytePtr, MutUntrackedOrigin],
+        in_buf: MutPointer[ImmBytePtr, MutUnsafeUntrackedOrigin],
         length: c_long,
     ) -> OpaqueOpt:
         var r = self._d2i_ssl_session(ps, in_buf, length)
@@ -2089,11 +1824,6 @@ struct OpenSslLib(Deinitable, Movable):
         var r = self._ssl_key_update(ssl, updatetype)
         _pin_lib(self)
         return r
-
-    @inline(.always)
-    def ssl_set_shutdown(self, ssl: Opaque, mode: c_int):
-        self._ssl_set_shutdown(ssl, mode)
-        _pin_lib(self)
 
     @inline(.always)
     def ssl_get_shutdown(self, ssl: Opaque) -> c_int:

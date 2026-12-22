@@ -6,8 +6,8 @@ from std.memory import ImmOpaquePointer, MutOpaquePointer
 from perno.spi import Send, Sync
 from perno_tls.error import TlsError, TlsErrorContext
 
-comptime BackendOpaque = MutOpaquePointer[MutUntrackedOrigin]
-comptime BackendImmOpaque = ImmOpaquePointer[ImmUntrackedOrigin]
+comptime BackendOpaque = MutOpaquePointer[MutUnsafeUntrackedOrigin]
+comptime BackendImmOpaque = ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
 comptime BackendOpaqueOpt = Optional[BackendOpaque]
 
 comptime SslCtxHandle = BackendOpaque

@@ -42,9 +42,180 @@ from perno.spi import (
     iovec,
 )
 from perno_tls._compat import downcast, forget_deinit, rebind_var
+from perno_tls.certs import OcspResponse
 from perno_tls.config import TlsVersion
 from perno_tls.error import TlsError, TlsErrorContext, TlsLastError
 from perno_tls.session import TlsConnectionInfo, TlsSession, _tls_wall_now_secs
+
+
+# ===-----------------------------------------------------------------------===#
+# Shared Zero-Alloc Reborrow & Vectored/BufChain Coalescing Helpers
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _reborrow_str[
+    dst_life: ImmOrigin
+](opt: Optional[StringSpan[_]]) -> Optional[StringSpan[dst_life]]:
+    guard case .some(s) = opt else:
+        return None
+    return Optional(
+        StringSpan[dst_life](
+            unsafe_from_utf8=Span[UInt8, dst_life](
+                unsafe_ptr=s.as_bytes()
+                .unsafe_ptr()
+                .unsafe_origin_cast[dst_life](),
+                length=s.byte_length(),
+            )
+        )
+    )
+
+
+@inline(.always)
+def _reborrow_bytes[
+    dst_life: ImmOrigin
+](opt: Optional[Span[UInt8, _]]) -> Optional[Span[UInt8, dst_life]]:
+    guard case .some(b) = opt else:
+        return None
+    return Optional(
+        Span[UInt8, dst_life](
+            unsafe_ptr=b.unsafe_ptr().as_imm().unsafe_origin_cast[dst_life](),
+            length=len(b),
+        )
+    )
+
+
+@fieldwise_init
+struct _FirstIovec(TrivialRegisterPassable):
+    var idx: Int
+    var length: Int
+    var ptr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
+    var has_second: Bool
+
+
+@inline(.always)
+def _scan_first_iovec(
+    iov_ptr: ImmPointer[iovec, ImmUnsafeUntrackedOrigin], cnt: Int
+) -> _FirstIovec:
+    var first_idx = -1
+    var first_len = 0
+    var first_ptr = ImmPointer[
+        UInt8, ImmUnsafeUntrackedOrigin
+    ].unsafe_dangling()
+    var has_second = False
+    for idx in range(cnt):
+        var seg_len = Int(iov_ptr[unsafe_offset=idx].iov_len)
+        if seg_len <= 0:
+            continue
+        guard case .some(base) = iov_ptr[unsafe_offset=idx].iov_base else:
+            continue
+        if first_idx < 0:
+            first_idx = idx
+            first_len = seg_len
+            first_ptr = (
+                base.unsafe_bitcast[UInt8]()
+                .as_imm()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+            )
+        else:
+            has_second = True
+            break
+    return _FirstIovec(first_idx, first_len, first_ptr, has_second)
+
+
+@inline(.always)
+def _coalesce_iovecs_into(
+    iov_ptr: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
+    start_idx: Int,
+    cnt: Int,
+    dst_ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
+    max_bytes: Int,
+) -> Int:
+    var stage_len = 0
+    for idx in range(start_idx, cnt):
+        var seg_len = Int(iov_ptr[unsafe_offset=idx].iov_len)
+        if seg_len <= 0:
+            continue
+        guard case .some(base) = iov_ptr[unsafe_offset=idx].iov_base else:
+            continue
+        var seg_ptr = (
+            base.unsafe_bitcast[UInt8]()
+            .as_imm()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+        )
+        var space = max_bytes - stage_len
+        var to_copy = seg_len if seg_len <= space else space
+        unsafe_memcpy(
+            dest=dst_ptr.unsafe_offset(stage_len),
+            src=seg_ptr,
+            count=to_copy,
+        )
+        stage_len += to_copy
+        if stage_len >= max_bytes:
+            break
+    return stage_len
+
+
+@inline(.never)
+def _write_vectored_coalesced_via_write[
+    W: AsyncWrite & Movable, I: Io, coalesce_size: Int = 16_384
+](
+    mut writer: W,
+    mut io: I,
+    iovs: Span[iovec, _],
+    start_idx: Int,
+) raises IoError -> Int:
+    """Cold helper holding the 16 KiB vectored coalescing buffer off the fast-path frame.
+    """
+    var stage = Array[UInt8, coalesce_size](uninitialized=True)
+    var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var stage_len = _coalesce_iovecs_into(
+        iovs.unsafe_ptr()
+        .as_imm()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
+        start_idx,
+        len(iovs),
+        stage_ptr,
+        coalesce_size,
+    )
+    if stage_len == 0:
+        return 0
+    return writer.write(
+        io,
+        Span[UInt8, ImmUnsafeUntrackedOrigin](
+            unsafe_ptr=stage_ptr.as_imm(), length=stage_len
+        ),
+    )
+
+
+def _write_vectored_via_write[
+    W: AsyncWrite & Movable, I: Io, coalesce_size: Int = 16_384
+](mut writer: W, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+    """Shared vectored write path bypassing the 16 KiB frame for single or >=16 KiB leading segments.
+    """
+    var n_iovs = len(iovs)
+    if n_iovs == 0:
+        return 0
+    var scan = _scan_first_iovec(
+        iovs.unsafe_ptr()
+        .as_imm()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
+        n_iovs,
+    )
+    if scan.idx < 0:
+        return 0
+    if not scan.has_second or scan.length >= coalesce_size:
+        return writer.write(
+            io,
+            Span[UInt8, ImmUnsafeUntrackedOrigin](
+                unsafe_ptr=scan.ptr, length=scan.length
+            ),
+        )
+    return _write_vectored_coalesced_via_write[W, I, coalesce_size](
+        writer, io, iovs, scan.idx
+    )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -182,25 +353,21 @@ def _read_with_ctrl[
     if case .some(rem) = rem_opt:
         timeout_opt = Optional(Duration.from_ns(rem))
     comptime if S == TcpStream:
-        return (
+        return rebind[MutPointer[TcpStream, origin_of(stream)]](
             Pointer(to=stream)
-            .unsafe_bitcast[TcpStream]()[]
-            .read_with(io, buf, timeout_opt, stop_token)
-        )
+        )[].read_with(io, buf, timeout_opt, stop_token)
     elif S == OwnedReadHalf:
-        return (
+        return rebind[MutPointer[OwnedReadHalf, origin_of(stream)]](
             Pointer(to=stream)
-            .unsafe_bitcast[OwnedReadHalf]()[]
-            .read_with(io, buf, timeout_opt, stop_token)
-        )
+        )[].read_with(io, buf, timeout_opt, stop_token)
     elif S == UnixStream:
-        return (
+        return rebind[MutPointer[UnixStream, origin_of(stream)]](
             Pointer(to=stream)
-            .unsafe_bitcast[UnixStream]()[]
-            .read_with(io, buf, timeout_opt, stop_token)
-        )
+        )[].read_with(io, buf, timeout_opt, stop_token)
     elif S == AsyncPipe:
-        var pipe_ptr = Pointer(to=stream).unsafe_bitcast[AsyncPipe]()
+        var pipe_ptr = rebind[MutPointer[AsyncPipe, origin_of(stream)]](
+            Pointer(to=stream)
+        )
         if pipe_ptr[].is_closed():
             raise IoError.BADF
         if len(buf) == 0:
@@ -235,25 +402,21 @@ def _write_with_ctrl[
     if case .some(rem) = rem_opt:
         timeout_opt = Optional(Duration.from_ns(rem))
     comptime if S == TcpStream:
-        return (
+        return rebind[MutPointer[TcpStream, origin_of(stream)]](
             Pointer(to=stream)
-            .unsafe_bitcast[TcpStream]()[]
-            .write_with(io, data, timeout_opt, stop_token)
-        )
+        )[].write_with(io, data, timeout_opt, stop_token)
     elif S == OwnedWriteHalf:
-        return (
+        return rebind[MutPointer[OwnedWriteHalf, origin_of(stream)]](
             Pointer(to=stream)
-            .unsafe_bitcast[OwnedWriteHalf]()[]
-            .write_with(io, data, timeout_opt, stop_token)
-        )
+        )[].write_with(io, data, timeout_opt, stop_token)
     elif S == UnixStream:
-        return (
+        return rebind[MutPointer[UnixStream, origin_of(stream)]](
             Pointer(to=stream)
-            .unsafe_bitcast[UnixStream]()[]
-            .write_with(io, data, timeout_opt, stop_token)
-        )
+        )[].write_with(io, data, timeout_opt, stop_token)
     elif S == AsyncPipe:
-        var pipe_ptr = Pointer(to=stream).unsafe_bitcast[AsyncPipe]()
+        var pipe_ptr = rebind[MutPointer[AsyncPipe, origin_of(stream)]](
+            Pointer(to=stream)
+        )
         if pipe_ptr[].is_closed():
             raise IoError.BADF
         if len(data) == 0:
@@ -292,11 +455,17 @@ def _writev2_with_ctrl[
         timeout_opt = Optional(Duration.from_ns(rem))
     var fd: Int32
     comptime if S == TcpStream:
-        fd = Pointer(to=stream).unsafe_bitcast[TcpStream]()[].fd
+        fd = rebind[MutPointer[TcpStream, origin_of(stream)]](
+            Pointer(to=stream)
+        )[].fd
     elif S == OwnedWriteHalf:
-        fd = Pointer(to=stream).unsafe_bitcast[OwnedWriteHalf]()[].fd
+        fd = rebind[MutPointer[OwnedWriteHalf, origin_of(stream)]](
+            Pointer(to=stream)
+        )[].fd
     elif S == UnixStream:
-        fd = Pointer(to=stream).unsafe_bitcast[UnixStream]()[].fd
+        fd = rebind[MutPointer[UnixStream, origin_of(stream)]](
+            Pointer(to=stream)
+        )[].fd
     else:
         return _write_with_ctrl(stream, io, s1, deadline_ns, stop_token)
     var iovs = Array[iovec, 2](fill=iovec())
@@ -304,20 +473,20 @@ def _writev2_with_ctrl[
         s1.unsafe_ptr()
         .unsafe_mut_cast[True]()
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var p2 = (
         s2.unsafe_ptr()
         .unsafe_mut_cast[True]()
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     iovs[0] = iovec(Optional(p1), c_size_t(len(s1)))
     iovs[1] = iovec(Optional(p2), c_size_t(len(s2)))
     var iov_imm = (
         iovs.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -391,6 +560,7 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
     ]
     comptime DEFAULT_CLOSE_NOTIFY_TIMEOUT: Duration = Duration.secs(5)
     comptime _WRITE_CHAIN_COALESCE_SIZE: Int = 16_384
+    comptime _PROBE_IDLE_MAX_STEPS: Int = 64
 
     var stream: Self.S
     var session: TlsSession
@@ -441,36 +611,28 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
         self_life: ImmOrigin
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         """Returns the negotiated ALPN protocol without heap allocation."""
-        guard case .some(alpn) = self.session.selected_alpn() else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=alpn.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=alpn.byte_length(),
-                )
-            )
-        )
+        return _reborrow_str[self_life](self.session.selected_alpn())
 
     @inline(.always)
     def server_name[
         self_life: ImmOrigin
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         """Returns the negotiated SNI hostname without heap allocation."""
-        guard case .some(sni) = self.session.server_name() else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=sni.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=sni.byte_length(),
-                )
-            )
-        )
+        return _reborrow_str[self_life](self.session.server_name())
+
+    @inline(.always)
+    def cipher_name[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
+        """Returns the negotiated TLS cipher suite name without heap allocation.
+        """
+        return _reborrow_str[self_life](self.session.cipher_name())
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        """Returns `True` if a peer certificate was presented and verified cleanly (zero alloc).
+        """
+        return self.session.peer_verified()
 
     @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
@@ -479,30 +641,52 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
         return self.session.protocol_version()
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        """Returns the negotiated TLS protocol version name without heap allocation.
+        """
+        return self.session.protocol_version_name()
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         """Returns `True` if this connection resumed a TLS session (zero alloc).
         """
         return self.session.is_resumed()
 
     @inline(.always)
+    def peer_ocsp_response_bytes[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[Span[UInt8, self_life]]:
+        """Returns a zero-alloc view of the peer's stapled OCSP response DER bytes, if any.
+        """
+        return _reborrow_bytes[self_life](
+            self.session.peer_ocsp_response_bytes()
+        )
+
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        """Returns a copy of the peer's stapled OCSP response, if present."""
+        return self.session.peer_ocsp_response()
+
+    @inline(.always)
     def fd(self) -> Int32 where Self.S == TcpStream:
-        return Pointer(to=self.stream).unsafe_bitcast[TcpStream]()[].fd
+        return rebind[ImmPointer[TcpStream, origin_of(self.stream)]](
+            Pointer(to=self.stream)
+        )[].fd
 
     @inline(.always)
     def peer_addr[
         I: Io
     ](self, mut io: I) raises IoError -> SockAddr where Self.S == TcpStream:
-        return (
-            Pointer(to=self.stream).unsafe_bitcast[TcpStream]()[].peer_addr(io)
-        )
+        return rebind[ImmPointer[TcpStream, origin_of(self.stream)]](
+            Pointer(to=self.stream)
+        )[].peer_addr(io)
 
     @inline(.always)
     def local_addr[
         I: Io
     ](self, mut io: I) raises IoError -> SockAddr where Self.S == TcpStream:
-        return (
-            Pointer(to=self.stream).unsafe_bitcast[TcpStream]()[].local_addr(io)
-        )
+        return rebind[ImmPointer[TcpStream, origin_of(self.stream)]](
+            Pointer(to=self.stream)
+        )[].local_addr(io)
 
     @inline(.always)
     def last_tls_error(self) -> TlsError:
@@ -915,8 +1099,11 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
             return 0
 
         var eof_signaled = False
+        var any_flushed = False
         while True:
             if stop_token.stop_requested():
+                if any_flushed:
+                    self.session.poisoned = True
                 self.session.last_write_err.set(
                     TlsError.from_io_error(IoError.STOPPED)
                 )
@@ -924,9 +1111,11 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 raise IoError.STOPPED
 
             if self.session.net_pending() >= self.session.bio_buf_size:
-                _ = self._flush_wbio(
+                var fl = self._flush_wbio(
                     io, deadline_ns, stop_token, poison_on_any_err=True
                 )
+                if fl > 0:
+                    any_flushed = True
 
             var step = self.session.write_plaintext(data)
             if step.is_bytes():
@@ -936,16 +1125,22 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 )
                 return written
             if step.is_want_write():
-                _ = self._flush_wbio(
+                var fl = self._flush_wbio(
                     io, deadline_ns, stop_token, poison_on_any_err=True
                 )
+                if fl > 0:
+                    any_flushed = True
                 continue
             if step.is_want_read():
-                _ = self._flush_wbio(
+                var fl = self._flush_wbio(
                     io, deadline_ns, stop_token, poison_on_any_err=True
                 )
+                if fl > 0:
+                    any_flushed = True
                 var wview = self.session.net_write_view()
                 if len(wview) == 0:
+                    if any_flushed:
+                        self.session.poisoned = True
                     self.session.last_write_err.set(TlsError.OPENSSL_ERROR)
                     self.session._last_dir_is_write = True
                     raise IoError.NO_BUFS
@@ -955,6 +1150,8 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                         self.stream, io, wview, deadline_ns, stop_token
                     )
                 except err:
+                    if any_flushed:
+                        self.session.poisoned = True
                     self.session.last_write_err.set(TlsError.from_io_error(err))
                     self.session._last_dir_is_write = True
                     raise err
@@ -963,6 +1160,8 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                     eof_signaled = False
                 else:
                     if eof_signaled:
+                        if any_flushed:
+                            self.session.poisoned = True
                         if self.session.ignore_unexpected_eof:
                             self.session.last_write_err.set(
                                 TlsError.from_io_error(IoError.EOF)
@@ -975,6 +1174,8 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                     _ = self.session.signal_transport_eof()
                     eof_signaled = True
                 continue
+            if any_flushed:
+                self.session.poisoned = True
             raise step.error().to_io_error()
 
     def write_all[
@@ -1117,7 +1318,7 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
     ](
         mut self,
         mut io: I,
-        iov_ptr: MutPointer[iovec, MutUntrackedOrigin],
+        iov_ptr: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         start_idx: Int,
         cnt: Int,
         deadline_ns: Optional[UInt64],
@@ -1132,46 +1333,15 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
             uninitialized=True
         )
         var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var stage_len = 0
-        var idx = start_idx
-        while idx < cnt:
-            var seg_len = Int(iov_ptr[unsafe_offset=idx].iov_len)
-            if seg_len <= 0:
-                idx += 1
-                continue
-            guard case .some(base) = iov_ptr[unsafe_offset=idx].iov_base else:
-                idx += 1
-                continue
-            var seg_ptr = (
-                base.unsafe_bitcast[UInt8]()
-                .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
-            )
-            var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
-            if seg_len <= space:
-                unsafe_memcpy(
-                    dest=stage_ptr.unsafe_offset(stage_len),
-                    src=seg_ptr,
-                    count=seg_len,
-                )
-                stage_len += seg_len
-                idx += 1
-                if stage_len == Self._WRITE_CHAIN_COALESCE_SIZE:
-                    break
-            else:
-                unsafe_memcpy(
-                    dest=stage_ptr.unsafe_offset(stage_len),
-                    src=seg_ptr,
-                    count=space,
-                )
-                stage_len = Self._WRITE_CHAIN_COALESCE_SIZE
-                break
+        var stage_len = _coalesce_iovecs_into(
+            iov_ptr, start_idx, cnt, stage_ptr, Self._WRITE_CHAIN_COALESCE_SIZE
+        )
         if stage_len > 0:
             self._write_chain_span(
                 io,
-                Span[UInt8, ImmUntrackedOrigin](
+                Span[UInt8, ImmUnsafeUntrackedOrigin](
                     unsafe_ptr=stage_ptr.as_imm(),
                     length=stage_len,
                 ),
@@ -1216,7 +1386,7 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
         var any_flushed = False
         var iovs = Array[iovec, 16](fill=iovec())
         var iov_ptr = Pointer(to=iovs[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         while not chain.is_empty():
@@ -1224,39 +1394,20 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
             if cnt == 0:
                 break
 
-            var first_idx = -1
-            var first_len = 0
-            var first_ptr = ImmPointer[
-                UInt8, ImmUntrackedOrigin
-            ].unsafe_dangling()
-            var has_second = False
-            for idx in range(cnt):
-                var seg_len = Int(iovs[idx].iov_len)
-                if seg_len <= 0:
-                    continue
-                guard case .some(base) = iovs[idx].iov_base else:
-                    continue
-                if first_idx < 0:
-                    first_idx = idx
-                    first_len = seg_len
-                    first_ptr = (
-                        base.unsafe_bitcast[UInt8]()
-                        .as_imm()
-                        .unsafe_origin_cast[ImmUntrackedOrigin]()
-                    )
-                else:
-                    has_second = True
-                    break
-
-            if first_idx < 0:
+            var iov_imm = iov_ptr.as_imm()
+            var scan = _scan_first_iovec(iov_imm, cnt)
+            if scan.idx < 0:
                 break
 
             # Zero-copy fast path for single or >=16 KiB leading segments (no 16 KiB frame)
-            if not has_second or first_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
+            if (
+                not scan.has_second
+                or scan.length >= Self._WRITE_CHAIN_COALESCE_SIZE
+            ):
                 self._write_chain_span(
                     io,
-                    Span[UInt8, ImmUntrackedOrigin](
-                        unsafe_ptr=first_ptr, length=first_len
+                    Span[UInt8, ImmUnsafeUntrackedOrigin](
+                        unsafe_ptr=scan.ptr, length=scan.length
                     ),
                     deadline_ns,
                     stop_token,
@@ -1268,8 +1419,8 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
 
             self._write_chain_coalesce_step(
                 io,
-                iov_ptr,
-                first_idx,
+                iov_imm,
+                scan.idx,
                 cnt,
                 deadline_ns,
                 stop_token,
@@ -1292,55 +1443,7 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                 raise err
         return total_written
 
-    @inline(.never)
-    def _write_vectored_coalesced[
-        I: Io
-    ](
-        mut self,
-        mut io: I,
-        iovs: Span[iovec, _],
-        start_idx: Int,
-    ) raises IoError -> Int:
-        """Cold helper holding the 16 KiB vectored coalescing buffer off the fast-path frame.
-        """
-        var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
-            uninitialized=True
-        )
-        var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        var stage_len = 0
-        var n_iovs = len(iovs)
-        for i in range(start_idx, n_iovs):
-            var seg_len = Int(iovs[i].iov_len)
-            if seg_len <= 0:
-                continue
-            guard case .some(base) = iovs[i].iov_base else:
-                continue
-            var seg_ptr = (
-                base.unsafe_bitcast[UInt8]()
-                .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
-            )
-            var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
-            var to_copy = seg_len if seg_len <= space else space
-            unsafe_memcpy(
-                dest=stage_ptr.unsafe_offset(stage_len),
-                src=seg_ptr,
-                count=to_copy,
-            )
-            stage_len += to_copy
-            if stage_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
-                break
-        if stage_len == 0:
-            return 0
-        return self.write(
-            io,
-            Span[UInt8, ImmUntrackedOrigin](
-                unsafe_ptr=stage_ptr.as_imm(), length=stage_len
-            ),
-        )
-
+    @inline(.always)
     def write_vectored[
         I: Io
     ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
@@ -1349,47 +1452,9 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
         Single-segment and >=16 KiB leading-segment calls bypass the 16 KiB
         coalescing stack frame entirely.
         """
-        var n_iovs = len(iovs)
-        if n_iovs == 0:
-            return 0
-        var first_idx = -1
-        var first_len = 0
-        var first_ptr = ImmPointer[UInt8, ImmUntrackedOrigin].unsafe_dangling()
-        var has_second = False
-        for i in range(n_iovs):
-            var seg_len = Int(iovs[i].iov_len)
-            if seg_len <= 0:
-                continue
-            guard case .some(base) = iovs[i].iov_base else:
-                continue
-            if first_idx < 0:
-                first_idx = i
-                first_len = seg_len
-                first_ptr = (
-                    base.unsafe_bitcast[UInt8]()
-                    .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
-                )
-                if first_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
-                    return self.write(
-                        io,
-                        Span[UInt8, ImmUntrackedOrigin](
-                            unsafe_ptr=first_ptr, length=first_len
-                        ),
-                    )
-            else:
-                has_second = True
-                break
-        if first_idx < 0:
-            return 0
-        if not has_second:
-            return self.write(
-                io,
-                Span[UInt8, ImmUntrackedOrigin](
-                    unsafe_ptr=first_ptr, length=first_len
-                ),
-            )
-        return self._write_vectored_coalesced(io, iovs, first_idx)
+        return _write_vectored_via_write[
+            Self, I, Self._WRITE_CHAIN_COALESCE_SIZE
+        ](self, io, iovs)
 
     def probe_idle_healthy[
         I: Io
@@ -1400,9 +1465,14 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
         heap allocations and zero `poll()`/sleep hacks:
         - Returns `True` if the connection is still open and idle.
         - Silently absorbs TLS 1.3 post-handshake `NewSessionTicket` and
-          `KeyUpdate` records (refreshing `SessionCache` TTL clock).
+          `KeyUpdate` records (refreshing `SessionCache` TTL clock) across
+          fragmented chunks (up to 64 pump steps).
         - Returns `False` on peer EOF, TCP RST, TLS `close_notify`/alert,
           poisoned/closed stream, or unsolicited application bytes.
+        - Invariant: if unsolicited application data was present and this
+          returns `False`, 1 decrypted byte has been consumed; callers must
+          discard/close the connection whenever `probe_idle_healthy` returns
+          `False`.
         """
         if (
             self._closed
@@ -1423,7 +1493,8 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
             self.io_timeout if self.io_timeout else Optional(Duration.secs(1)),
         )
         var probe_byte = Array[UInt8, 1](fill=UInt8(0))
-        for _ in range(16):
+        var eof_signaled = False
+        for _ in range(Self._PROBE_IDLE_MAX_STEPS):
             var step = self.session.read_plaintext(Span(probe_byte))
             var pending = self.session.net_pending()
             if step.is_error():
@@ -1453,7 +1524,7 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                     n = io.io_try_recv(
                         fd,
                         wview.unsafe_ptr().unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ](),
                         len(wview),
                     )
@@ -1461,8 +1532,12 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
                     return err == IoError.AGAIN
                 if n > 0:
                     self.session.net_write_commit(n)
+                    eof_signaled = False
                     continue
+                if eof_signaled:
+                    return False
                 _ = self.session.signal_transport_eof()
+                eof_signaled = True
                 continue
             return False
         return False
@@ -1481,7 +1556,9 @@ struct TlsStream[S: AsyncRead & AsyncWrite & Movable](
         self.session.poisoned = True
         self.session.free_now()
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var tcp = Pointer(to=self.stream).unsafe_bitcast[TcpStream]()
+            var tcp = rebind[MutPointer[TcpStream, origin_of(self.stream)]](
+                Pointer(to=self.stream)
+            )
             if not tcp[]._closed and tcp[].fd >= 0:
                 _ = external_call["close", c_int](c_int(tcp[].fd))
                 tcp[]._closed = True
@@ -1714,12 +1791,34 @@ struct TlsStreamHandle[S: AsyncRead & AsyncWrite & Movable, origin: MutOrigin](
         return self._ptr.as_imm()[].server_name()
 
     @inline(.always)
+    def cipher_name(self) -> Optional[StringSpan[ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].cipher_name()
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        return self._ptr[].peer_verified()
+
+    @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
         return self._ptr[].protocol_version()
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        return self._ptr[].protocol_version_name()
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         return self._ptr[].is_resumed()
+
+    @inline(.always)
+    def peer_ocsp_response_bytes(
+        self,
+    ) -> Optional[Span[UInt8, ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].peer_ocsp_response_bytes()
+
+    @inline(.always)
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        return self._ptr[].peer_ocsp_response()
 
     @inline(.always)
     def set_io_timeout(self, timeout: Optional[Duration]):
@@ -1928,7 +2027,7 @@ struct _TlsSplitCore[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     var _flushing: Bool
     var ssl_write_in_progress: Bool
     var rbio_gen: UInt64
-    var slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
+    var slab: Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -1936,7 +2035,9 @@ struct _TlsSplitCore[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         var read_half: Self.R,
         var write_half: Self.W,
         io_timeout: Optional[Duration],
-        slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]] = None,
+        slab: Optional[
+            MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]
+        ] = None,
     ):
         self.refs = Atomic[UInt8](UInt8(2))
         self.session = session^
@@ -1973,7 +2074,7 @@ struct _TlsSplitCore[R: AsyncRead & Movable, W: AsyncWrite & Movable](
 @inline(.always)
 def _release_split_core_ref[
     R: AsyncRead & Movable, W: AsyncWrite & Movable
-](core: Optional[MutPointer[_TlsSplitCore[R, W], MutUntrackedOrigin]]):
+](core: Optional[MutPointer[_TlsSplitCore[R, W], MutUnsafeUntrackedOrigin]]):
     if case .some(cp) = core:
         if cp[].refs.fetch_sub[ordering=.acquire_release](UInt8(1)) == UInt8(1):
             cp[].session.free_now()
@@ -1984,8 +2085,8 @@ def _release_split_core_ref[
 def _free_tls_split_core_storage[
     R: AsyncRead & Movable, W: AsyncWrite & Movable
 ](
-    ptr: MutPointer[_TlsSplitCore[R, W], MutUntrackedOrigin],
-    slab_opt: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+    ptr: MutPointer[_TlsSplitCore[R, W], MutUnsafeUntrackedOrigin],
+    slab_opt: Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]],
 ):
     comptime if size_of[_TlsSplitCore[R, W]]() <= 4096 and align_of[
         _TlsSplitCore[R, W]
@@ -2003,7 +2104,7 @@ def _free_tls_split_core_storage[
 @inline(.always)
 def _free_tls_split_core[
     R: AsyncRead & Movable, W: AsyncWrite & Movable
-](ptr: MutPointer[_TlsSplitCore[R, W], MutUntrackedOrigin]):
+](ptr: MutPointer[_TlsSplitCore[R, W], MutUnsafeUntrackedOrigin]):
     var slab_opt = ptr[].slab
     ptr.unsafe_deinit_pointee()
     _free_tls_split_core_storage(ptr, slab_opt)
@@ -2012,8 +2113,8 @@ def _free_tls_split_core[
 def _alloc_tls_split_core[
     R: AsyncRead & Movable, W: AsyncWrite & Movable, I: Io
 ](mut io: I) -> Tuple[
-    MutPointer[_TlsSplitCore[R, W], MutUntrackedOrigin],
-    Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+    MutPointer[_TlsSplitCore[R, W], MutUnsafeUntrackedOrigin],
+    Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]],
 ]:
     comptime if size_of[_TlsSplitCore[R, W]]() <= 4096 and align_of[
         _TlsSplitCore[R, W]
@@ -2026,7 +2127,7 @@ def _alloc_tls_split_core[
     var mem = alloc(layout)
     return (
         mem^.into_thin().unsafe_leak(),
-        Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]](None),
+        Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]](None),
     )
 
 
@@ -2045,8 +2146,12 @@ def _make_tls_split_halves[
 
     var r_holder = MaybeUninit[R](read_half^)
     var w_holder = MaybeUninit[W](write_half^)
-    var rp = r_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    var wp = w_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var rp = r_holder.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var wp = w_holder.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _init_refs() -> Atomic[UInt8]:
         return Atomic[UInt8](UInt8(2))
@@ -2085,7 +2190,7 @@ def _make_tls_split_halves[
 def _flush_split_wbio_locked[
     R: AsyncRead & Movable, W: AsyncWrite & Movable, I: Io
 ](
-    cp: MutPointer[_TlsSplitCore[R, W], MutUntrackedOrigin],
+    cp: MutPointer[_TlsSplitCore[R, W], MutUnsafeUntrackedOrigin],
     mut io: I,
     deadline_ns: Optional[UInt64],
     stop_token: StopToken,
@@ -2241,7 +2346,7 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     """
 
     var _core: Optional[
-        MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin]
+        MutPointer[_TlsSplitCore[Self.R, Self.W], MutUnsafeUntrackedOrigin]
     ]
     var _last_err: TlsLastError
 
@@ -2249,7 +2354,7 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     def __init__(
         out self,
         core: Optional[
-            MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin]
+            MutPointer[_TlsSplitCore[Self.R, Self.W], MutUnsafeUntrackedOrigin]
         ],
     ):
         self._core = core
@@ -2273,7 +2378,7 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     def _take_core(
         deinit self,
     ) -> Optional[
-        MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin]
+        MutPointer[_TlsSplitCore[Self.R, Self.W], MutUnsafeUntrackedOrigin]
     ]:
         return self._core
 
@@ -2324,18 +2429,7 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         guard case .some(cp) = self._core else:
             return None
-        guard case .some(alpn) = cp.as_imm()[].session.selected_alpn() else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=alpn.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=alpn.byte_length(),
-                )
-            )
-        )
+        return _reborrow_str[self_life](cp.as_imm()[].session.selected_alpn())
 
     @inline(.always)
     def server_name[
@@ -2343,18 +2437,21 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         guard case .some(cp) = self._core else:
             return None
-        guard case .some(sni) = cp.as_imm()[].session.server_name() else:
+        return _reborrow_str[self_life](cp.as_imm()[].session.server_name())
+
+    @inline(.always)
+    def cipher_name[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
+        guard case .some(cp) = self._core else:
             return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=sni.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=sni.byte_length(),
-                )
-            )
-        )
+        return _reborrow_str[self_life](cp.as_imm()[].session.cipher_name())
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        if case .some(cp) = self._core:
+            return cp[].session.peer_verified()
+        return False
 
     @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
@@ -2363,10 +2460,31 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         return None
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        if case .some(cp) = self._core:
+            return cp[].session.protocol_version_name()
+        return None
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         if case .some(cp) = self._core:
             return cp[].session.is_resumed()
         return False
+
+    @inline(.always)
+    def peer_ocsp_response_bytes[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[Span[UInt8, self_life]]:
+        guard case .some(cp) = self._core else:
+            return None
+        return _reborrow_bytes[self_life](
+            cp.as_imm()[].session.peer_ocsp_response_bytes()
+        )
+
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        if case .some(cp) = self._core:
+            return cp[].session.peer_ocsp_response()
+        return None
 
     @inline(.always)
     def set_io_timeout(mut self, timeout: Optional[Duration]):
@@ -2379,12 +2497,9 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ) -> Int32 where Self.R == OwnedReadHalf and Self.W == OwnedWriteHalf:
         if case .some(cp) = self._core:
             if cp[].has_read_half:
-                return (
-                    cp[]
-                    .read_half.unsafe_ptr()
-                    .unsafe_bitcast[OwnedReadHalf]()[]
-                    .fd
-                )
+                return rebind[
+                    MutPointer[OwnedReadHalf, origin_of(cp[].read_half)]
+                ](cp[].read_half.unsafe_ptr())[].fd
         return Int32(-1)
 
     @inline(.always)
@@ -2397,12 +2512,9 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             raise IoError.BADF
         if not cp[].has_read_half:
             raise IoError.BADF
-        return (
-            cp[]
-            .read_half.unsafe_ptr()
-            .unsafe_bitcast[OwnedReadHalf]()[]
-            .peer_addr(io)
-        )
+        return rebind[MutPointer[OwnedReadHalf, origin_of(cp[].read_half)]](
+            cp[].read_half.unsafe_ptr()
+        )[].peer_addr(io)
 
     @inline(.always)
     def local_addr[
@@ -2414,12 +2526,9 @@ struct TlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             raise IoError.BADF
         if not cp[].has_read_half:
             raise IoError.BADF
-        return (
-            cp[]
-            .read_half.unsafe_ptr()
-            .unsafe_bitcast[OwnedReadHalf]()[]
-            .local_addr(io)
-        )
+        return rebind[MutPointer[OwnedReadHalf, origin_of(cp[].read_half)]](
+            cp[].read_half.unsafe_ptr()
+        )[].local_addr(io)
 
     @inline(.always)
     def read[
@@ -2744,7 +2853,7 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     comptime _WRITE_CHAIN_COALESCE_SIZE: Int = 16_384
 
     var _core: Optional[
-        MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin]
+        MutPointer[_TlsSplitCore[Self.R, Self.W], MutUnsafeUntrackedOrigin]
     ]
     var _last_err: TlsLastError
 
@@ -2752,7 +2861,7 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     def __init__(
         out self,
         core: Optional[
-            MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin]
+            MutPointer[_TlsSplitCore[Self.R, Self.W], MutUnsafeUntrackedOrigin]
         ],
     ):
         self._core = core
@@ -2776,7 +2885,7 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     def _take_core(
         deinit self,
     ) -> Optional[
-        MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin]
+        MutPointer[_TlsSplitCore[Self.R, Self.W], MutUnsafeUntrackedOrigin]
     ]:
         return self._core
 
@@ -2827,18 +2936,7 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         guard case .some(cp) = self._core else:
             return None
-        guard case .some(alpn) = cp.as_imm()[].session.selected_alpn() else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=alpn.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=alpn.byte_length(),
-                )
-            )
-        )
+        return _reborrow_str[self_life](cp.as_imm()[].session.selected_alpn())
 
     @inline(.always)
     def server_name[
@@ -2846,18 +2944,21 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         guard case .some(cp) = self._core else:
             return None
-        guard case .some(sni) = cp.as_imm()[].session.server_name() else:
+        return _reborrow_str[self_life](cp.as_imm()[].session.server_name())
+
+    @inline(.always)
+    def cipher_name[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
+        guard case .some(cp) = self._core else:
             return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=sni.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=sni.byte_length(),
-                )
-            )
-        )
+        return _reborrow_str[self_life](cp.as_imm()[].session.cipher_name())
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        if case .some(cp) = self._core:
+            return cp[].session.peer_verified()
+        return False
 
     @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
@@ -2866,10 +2967,31 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         return None
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        if case .some(cp) = self._core:
+            return cp[].session.protocol_version_name()
+        return None
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         if case .some(cp) = self._core:
             return cp[].session.is_resumed()
         return False
+
+    @inline(.always)
+    def peer_ocsp_response_bytes[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[Span[UInt8, self_life]]:
+        guard case .some(cp) = self._core else:
+            return None
+        return _reborrow_bytes[self_life](
+            cp.as_imm()[].session.peer_ocsp_response_bytes()
+        )
+
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        if case .some(cp) = self._core:
+            return cp[].session.peer_ocsp_response()
+        return None
 
     @inline(.always)
     def set_io_timeout(mut self, timeout: Optional[Duration]):
@@ -2882,12 +3004,9 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ) -> Int32 where Self.R == OwnedReadHalf and Self.W == OwnedWriteHalf:
         if case .some(cp) = self._core:
             if cp[].has_write_half:
-                return (
-                    cp[]
-                    .write_half.unsafe_ptr()
-                    .unsafe_bitcast[OwnedWriteHalf]()[]
-                    .fd
-                )
+                return rebind[
+                    MutPointer[OwnedWriteHalf, origin_of(cp[].write_half)]
+                ](cp[].write_half.unsafe_ptr())[].fd
         return Int32(-1)
 
     @inline(.always)
@@ -2900,12 +3019,9 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             raise IoError.BADF
         if not cp[].has_write_half:
             raise IoError.BADF
-        return (
-            cp[]
-            .write_half.unsafe_ptr()
-            .unsafe_bitcast[OwnedWriteHalf]()[]
-            .peer_addr(io)
-        )
+        return rebind[MutPointer[OwnedWriteHalf, origin_of(cp[].write_half)]](
+            cp[].write_half.unsafe_ptr()
+        )[].peer_addr(io)
 
     @inline(.always)
     def local_addr[
@@ -2917,18 +3033,15 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             raise IoError.BADF
         if not cp[].has_write_half:
             raise IoError.BADF
-        return (
-            cp[]
-            .write_half.unsafe_ptr()
-            .unsafe_bitcast[OwnedWriteHalf]()[]
-            .local_addr(io)
-        )
+        return rebind[MutPointer[OwnedWriteHalf, origin_of(cp[].write_half)]](
+            cp[].write_half.unsafe_ptr()
+        )[].local_addr(io)
 
     def _pump_split_want_read[
         I: Io
     ](
         mut self,
-        cp: MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin],
+        cp: MutPointer[_TlsSplitCore[Self.R, Self.W], MutUnsafeUntrackedOrigin],
         mut io: I,
         deadline_ns: Optional[UInt64],
         stop_token: StopToken,
@@ -3015,6 +3128,7 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             raise IoError.STOPPED
 
         var eof_signaled = False
+        var any_flushed = False
         while True:
             var mtx_guard: LocalMutexGuard
             try:
@@ -3022,10 +3136,16 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                     io, cp[].write_flush_mutex, deadline_ns, stop_token
                 )
             except err:
+                if any_flushed:
+                    cp[].poisoned = True
+                    cp[].session.poisoned = True
                 self._last_err.set(TlsError.from_io_error(err))
                 raise err
 
             if stop_token.stop_requested():
+                if any_flushed:
+                    cp[].poisoned = True
+                    cp[].session.poisoned = True
                 self._last_err.set(TlsError.from_io_error(IoError.STOPPED))
                 _ = mtx_guard^
                 raise IoError.STOPPED
@@ -3035,6 +3155,9 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                 _ = mtx_guard^
                 raise IoError.CONNABORTED
             if cp[].write_closed or cp[].session.write_shutdown:
+                if any_flushed:
+                    cp[].poisoned = True
+                    cp[].session.poisoned = True
                 self._last_err.set(TlsError.CLOSED)
                 _ = mtx_guard^
                 raise IoError.BADF
@@ -3042,13 +3165,15 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             while True:
                 if cp[].session.net_pending() >= cp[].session.bio_buf_size:
                     try:
-                        _ = _flush_split_wbio_locked(
+                        var fl = _flush_split_wbio_locked(
                             cp,
                             io,
                             deadline_ns,
                             stop_token,
                             poison_on_any_err=True,
                         )
+                        if fl > 0:
+                            any_flushed = True
                     except err:
                         cp[].ssl_write_in_progress = False
                         self._last_err.set(TlsError.from_io_error(err))
@@ -3077,13 +3202,15 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                 if step.is_want_write():
                     cp[].ssl_write_in_progress = True
                     try:
-                        _ = _flush_split_wbio_locked(
+                        var fl = _flush_split_wbio_locked(
                             cp,
                             io,
                             deadline_ns,
                             stop_token,
                             poison_on_any_err=True,
                         )
+                        if fl > 0:
+                            any_flushed = True
                     except err:
                         cp[].ssl_write_in_progress = False
                         self._last_err.set(TlsError.from_io_error(err))
@@ -3093,19 +3220,24 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                 if step.is_want_read():
                     cp[].ssl_write_in_progress = False
                     try:
-                        _ = _flush_split_wbio_locked(
+                        var fl = _flush_split_wbio_locked(
                             cp,
                             io,
                             deadline_ns,
                             stop_token,
                             poison_on_any_err=True,
                         )
+                        if fl > 0:
+                            any_flushed = True
                     except err:
                         self._last_err.set(TlsError.from_io_error(err))
                         _ = mtx_guard^
                         raise err
                     break
                 cp[].ssl_write_in_progress = False
+                if any_flushed:
+                    cp[].poisoned = True
+                    cp[].session.poisoned = True
                 self._last_err = cp[].session.last_write_err
                 _ = mtx_guard^
                 raise step.error().to_io_error()
@@ -3116,6 +3248,9 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                     cp, io, deadline_ns, stop_token, eof_signaled
                 )
             except err:
+                if any_flushed:
+                    cp[].poisoned = True
+                    cp[].session.poisoned = True
                 self._last_err.set(TlsError.from_io_error(err))
                 raise err
             continue
@@ -3162,7 +3297,7 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         I: Io
     ](
         mut self,
-        cp: MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin],
+        cp: MutPointer[_TlsSplitCore[Self.R, Self.W], MutUnsafeUntrackedOrigin],
         mut io: I,
         src: Span[UInt8, _],
         deadline_ns: Optional[UInt64],
@@ -3292,9 +3427,9 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         I: Io
     ](
         mut self,
-        cp: MutPointer[_TlsSplitCore[Self.R, Self.W], MutUntrackedOrigin],
+        cp: MutPointer[_TlsSplitCore[Self.R, Self.W], MutUnsafeUntrackedOrigin],
         mut io: I,
-        iov_ptr: MutPointer[iovec, MutUntrackedOrigin],
+        iov_ptr: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         start_idx: Int,
         cnt: Int,
         deadline_ns: Optional[UInt64],
@@ -3310,47 +3445,16 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             uninitialized=True
         )
         var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var stage_len = 0
-        var idx = start_idx
-        while idx < cnt:
-            var seg_len = Int(iov_ptr[unsafe_offset=idx].iov_len)
-            if seg_len <= 0:
-                idx += 1
-                continue
-            guard case .some(base) = iov_ptr[unsafe_offset=idx].iov_base else:
-                idx += 1
-                continue
-            var seg_ptr = (
-                base.unsafe_bitcast[UInt8]()
-                .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
-            )
-            var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
-            if seg_len <= space:
-                unsafe_memcpy(
-                    dest=stage_ptr.unsafe_offset(stage_len),
-                    src=seg_ptr,
-                    count=seg_len,
-                )
-                stage_len += seg_len
-                idx += 1
-                if stage_len == Self._WRITE_CHAIN_COALESCE_SIZE:
-                    break
-            else:
-                unsafe_memcpy(
-                    dest=stage_ptr.unsafe_offset(stage_len),
-                    src=seg_ptr,
-                    count=space,
-                )
-                stage_len = Self._WRITE_CHAIN_COALESCE_SIZE
-                break
+        var stage_len = _coalesce_iovecs_into(
+            iov_ptr, start_idx, cnt, stage_ptr, Self._WRITE_CHAIN_COALESCE_SIZE
+        )
         if stage_len > 0:
             self._write_split_chain_span(
                 cp,
                 io,
-                Span[UInt8, ImmUntrackedOrigin](
+                Span[UInt8, ImmUnsafeUntrackedOrigin](
                     unsafe_ptr=stage_ptr.as_imm(),
                     length=stage_len,
                 ),
@@ -3404,7 +3508,7 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         var any_flushed = False
         var iovs = Array[iovec, 16](fill=iovec())
         var iov_ptr = Pointer(to=iovs[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         while not chain.is_empty():
@@ -3412,39 +3516,20 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             if cnt == 0:
                 break
 
-            var first_idx = -1
-            var first_len = 0
-            var first_ptr = ImmPointer[
-                UInt8, ImmUntrackedOrigin
-            ].unsafe_dangling()
-            var has_second = False
-            for idx in range(cnt):
-                var seg_len = Int(iovs[idx].iov_len)
-                if seg_len <= 0:
-                    continue
-                guard case .some(base) = iovs[idx].iov_base else:
-                    continue
-                if first_idx < 0:
-                    first_idx = idx
-                    first_len = seg_len
-                    first_ptr = (
-                        base.unsafe_bitcast[UInt8]()
-                        .as_imm()
-                        .unsafe_origin_cast[ImmUntrackedOrigin]()
-                    )
-                else:
-                    has_second = True
-                    break
-
-            if first_idx < 0:
+            var iov_imm = iov_ptr.as_imm()
+            var scan = _scan_first_iovec(iov_imm, cnt)
+            if scan.idx < 0:
                 break
 
-            if not has_second or first_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
+            if (
+                not scan.has_second
+                or scan.length >= Self._WRITE_CHAIN_COALESCE_SIZE
+            ):
                 self._write_split_chain_span(
                     cp,
                     io,
-                    Span[UInt8, ImmUntrackedOrigin](
-                        unsafe_ptr=first_ptr, length=first_len
+                    Span[UInt8, ImmUnsafeUntrackedOrigin](
+                        unsafe_ptr=scan.ptr, length=scan.length
                     ),
                     deadline_ns,
                     stop_token,
@@ -3458,8 +3543,8 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             self._write_split_chain_coalesce_step(
                 cp,
                 io,
-                iov_ptr,
-                first_idx,
+                iov_imm,
+                scan.idx,
                 cnt,
                 deadline_ns,
                 stop_token,
@@ -3497,55 +3582,7 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         _ = mtx_guard^
         return total_written
 
-    @inline(.never)
-    def _write_vectored_coalesced[
-        I: Io
-    ](
-        mut self,
-        mut io: I,
-        iovs: Span[iovec, _],
-        start_idx: Int,
-    ) raises IoError -> Int:
-        """Cold helper holding the 16 KiB vectored coalescing buffer off the fast-path frame.
-        """
-        var stage = Array[UInt8, Self._WRITE_CHAIN_COALESCE_SIZE](
-            uninitialized=True
-        )
-        var stage_ptr = Pointer(to=stage[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        var stage_len = 0
-        var n_iovs = len(iovs)
-        for i in range(start_idx, n_iovs):
-            var seg_len = Int(iovs[i].iov_len)
-            if seg_len <= 0:
-                continue
-            guard case .some(base) = iovs[i].iov_base else:
-                continue
-            var seg_ptr = (
-                base.unsafe_bitcast[UInt8]()
-                .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
-            )
-            var space = Self._WRITE_CHAIN_COALESCE_SIZE - stage_len
-            var to_copy = seg_len if seg_len <= space else space
-            unsafe_memcpy(
-                dest=stage_ptr.unsafe_offset(stage_len),
-                src=seg_ptr,
-                count=to_copy,
-            )
-            stage_len += to_copy
-            if stage_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
-                break
-        if stage_len == 0:
-            return 0
-        return self.write(
-            io,
-            Span[UInt8, ImmUntrackedOrigin](
-                unsafe_ptr=stage_ptr.as_imm(), length=stage_len
-            ),
-        )
-
+    @inline(.always)
     def write_vectored[
         I: Io
     ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
@@ -3554,47 +3591,9 @@ struct TlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         Single-segment and >=16 KiB leading-segment calls bypass the 16 KiB
         coalescing stack frame entirely.
         """
-        var n_iovs = len(iovs)
-        if n_iovs == 0:
-            return 0
-        var first_idx = -1
-        var first_len = 0
-        var first_ptr = ImmPointer[UInt8, ImmUntrackedOrigin].unsafe_dangling()
-        var has_second = False
-        for i in range(n_iovs):
-            var seg_len = Int(iovs[i].iov_len)
-            if seg_len <= 0:
-                continue
-            guard case .some(base) = iovs[i].iov_base else:
-                continue
-            if first_idx < 0:
-                first_idx = i
-                first_len = seg_len
-                first_ptr = (
-                    base.unsafe_bitcast[UInt8]()
-                    .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
-                )
-                if first_len >= Self._WRITE_CHAIN_COALESCE_SIZE:
-                    return self.write(
-                        io,
-                        Span[UInt8, ImmUntrackedOrigin](
-                            unsafe_ptr=first_ptr, length=first_len
-                        ),
-                    )
-            else:
-                has_second = True
-                break
-        if first_idx < 0:
-            return 0
-        if not has_second:
-            return self.write(
-                io,
-                Span[UInt8, ImmUntrackedOrigin](
-                    unsafe_ptr=first_ptr, length=first_len
-                ),
-            )
-        return self._write_vectored_coalesced(io, iovs, first_idx)
+        return _write_vectored_via_write[
+            Self, I, Self._WRITE_CHAIN_COALESCE_SIZE
+        ](self, io, iovs)
 
     def flush[I: Io](mut self, mut io: I) raises IoError:
         guard case .some(cp) = self._core else:
@@ -3859,12 +3858,34 @@ struct TlsReadHalfHandle[
         return self._ptr.as_imm()[].server_name()
 
     @inline(.always)
+    def cipher_name(self) -> Optional[StringSpan[ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].cipher_name()
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        return self._ptr[].peer_verified()
+
+    @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
         return self._ptr[].protocol_version()
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        return self._ptr[].protocol_version_name()
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         return self._ptr[].is_resumed()
+
+    @inline(.always)
+    def peer_ocsp_response_bytes(
+        self,
+    ) -> Optional[Span[UInt8, ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].peer_ocsp_response_bytes()
+
+    @inline(.always)
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        return self._ptr[].peer_ocsp_response()
 
     @inline(.always)
     def set_io_timeout(self, timeout: Optional[Duration]):
@@ -3960,12 +3981,34 @@ struct TlsWriteHalfHandle[
         return self._ptr.as_imm()[].server_name()
 
     @inline(.always)
+    def cipher_name(self) -> Optional[StringSpan[ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].cipher_name()
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        return self._ptr[].peer_verified()
+
+    @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
         return self._ptr[].protocol_version()
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        return self._ptr[].protocol_version_name()
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         return self._ptr[].is_resumed()
+
+    @inline(.always)
+    def peer_ocsp_response_bytes(
+        self,
+    ) -> Optional[Span[UInt8, ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].peer_ocsp_response_bytes()
+
+    @inline(.always)
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        return self._ptr[].peer_ocsp_response()
 
     @inline(.always)
     def set_io_timeout(self, timeout: Optional[Duration]):

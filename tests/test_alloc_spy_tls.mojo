@@ -490,10 +490,14 @@ def _run_zero_steady_state_maybe_tls[
                                 " WPACKET_SUB bound"
                             ),
                         )
-                        # Verify TLS probe_idle_healthy hits strictly 0 allocs on idle conn
+                        # Verify TLS probe_idle_healthy & zero-alloc accessors hit strictly 0 allocs
                         spy_ptr[].reset()
                         for _ in range(16):
                             assert_true(c.probe_idle_healthy(io))
+                            assert_true(Bool(c.cipher_name()))
+                            assert_true(c.peer_verified())
+                            assert_true(Bool(c.protocol_version_name()))
+                            _ = c.peer_ocsp_response_bytes()
                         var probe_cnt = spy_ptr[].count()
                         if probe_cnt != UInt64(0):
                             spy_ptr[].dump_recent()
@@ -501,8 +505,8 @@ def _run_zero_steady_state_maybe_tls[
                             probe_cnt,
                             UInt64(0),
                             (
-                                "MaybeTlsStream(Tls).probe_idle_healthy must"
-                                " hit 0 allocs on idle conn"
+                                "MaybeTlsStream(Tls).probe_idle_healthy +"
+                                " zero-alloc accessors must hit 0 allocs"
                             ),
                         )
         return True

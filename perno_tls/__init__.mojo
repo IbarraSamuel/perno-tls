@@ -17,7 +17,7 @@
 
 from perno.spi import SplittableStream
 from perno_tls._compat import PERNO_TLS_VERSION
-from perno_tls.acceptor import TlsAcceptor
+from perno_tls.acceptor import TlsAcceptor, TlsReloadHandle
 from perno_tls.certs import (
     CertKeyPair,
     CertResolver,

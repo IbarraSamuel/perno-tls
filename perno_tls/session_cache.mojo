@@ -69,13 +69,13 @@ def _serialize_ssl_session(
         return None
     var der = List[UInt8](length=n, fill=UInt8(0))
     var out_p: Optional[BytePtr] = Optional(
-        der.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        der.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var wrote = Int(
         lib.i2d_ssl_session(
             sess,
             Optional(
-                Pointer(to=out_p).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=out_p).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             ),
         )
     )
@@ -96,9 +96,9 @@ def _deserialize_ssl_session(
     if len(der) == 0:
         return None
     var p: ImmBytePtr = (
-        der.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        der.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
-    var pp = Pointer(to=p).unsafe_origin_cast[MutUntrackedOrigin]()
+    var pp = Pointer(to=p).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var sess_opt = lib.d2i_ssl_session(None, pp, c_long(len(der)))
     _ = p
     if not sess_opt:
@@ -353,7 +353,7 @@ struct SessionCache(Copyable, Deinitable, Movable, Send, Sync):
     """Thread-safe (or shard-local) atomic-refcounted bounded LRU+TTL client session cache.
     """
 
-    var _box: MutPointer[_SessionCacheBox, MutUntrackedOrigin]
+    var _box: MutPointer[_SessionCacheBox, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
@@ -421,9 +421,9 @@ struct SessionCache(Copyable, Deinitable, Movable, Send, Sync):
     @inline(.always)
     def state_ptr(
         self,
-    ) -> MutPointer[SessionCacheState, MutUntrackedOrigin]:
+    ) -> MutPointer[SessionCacheState, MutUnsafeUntrackedOrigin]:
         return Pointer(to=self._box[].state).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     def clone_isolated(self) raises TlsError -> Self:

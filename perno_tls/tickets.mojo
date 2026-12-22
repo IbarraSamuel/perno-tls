@@ -2,7 +2,7 @@
 
 from std.collections import Array
 from std.ffi import c_int, c_size_t, c_uint
-from std.memory import Pointer
+from std.memory import Pointer, unsafe_memcpy
 
 from perno.spi import Send, Sync, constant_time_eq, secure_zero
 from perno_tls.backend.openssl3 import OpenSsl3Backend
@@ -65,7 +65,7 @@ struct TicketKey(Copyable, Deinitable, Movable, Send):
         var lctx = lib.libctx()
         var buf = Array[UInt8, TICKET_KEY_TOTAL_LEN](fill=UInt8(0))
         var buf_ptr = Pointer(to=buf[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var rc = lib.rand_bytes_ex(
             lctx, buf_ptr, c_size_t(TICKET_KEY_TOTAL_LEN), c_uint(0)
@@ -78,15 +78,25 @@ struct TicketKey(Copyable, Deinitable, Movable, Send):
             )
             raise TlsError.OPENSSL_ERROR
 
-        var name = Array[UInt8, TICKET_KEY_NAME_LEN](fill=UInt8(0))
-        var aes_key = Array[UInt8, TICKET_KEY_AES_LEN](fill=UInt8(0))
-        var hmac_key = Array[UInt8, TICKET_KEY_HMAC_LEN](fill=UInt8(0))
-        for i in range(TICKET_KEY_NAME_LEN):
-            name[i] = buf[i]
-        for i in range(TICKET_KEY_AES_LEN):
-            aes_key[i] = buf[TICKET_KEY_NAME_LEN + i]
-        for i in range(TICKET_KEY_HMAC_LEN):
-            hmac_key[i] = buf[TICKET_KEY_NAME_LEN + TICKET_KEY_AES_LEN + i]
+        var name = Array[UInt8, TICKET_KEY_NAME_LEN](uninitialized=True)
+        var aes_key = Array[UInt8, TICKET_KEY_AES_LEN](uninitialized=True)
+        var hmac_key = Array[UInt8, TICKET_KEY_HMAC_LEN](uninitialized=True)
+        var src_imm = buf_ptr.as_imm()
+        unsafe_memcpy(
+            dest=Pointer(to=name[0]),
+            src=src_imm,
+            count=TICKET_KEY_NAME_LEN,
+        )
+        unsafe_memcpy(
+            dest=Pointer(to=aes_key[0]),
+            src=src_imm.unsafe_offset(TICKET_KEY_NAME_LEN),
+            count=TICKET_KEY_AES_LEN,
+        )
+        unsafe_memcpy(
+            dest=Pointer(to=hmac_key[0]),
+            src=src_imm.unsafe_offset(TICKET_KEY_NAME_LEN + TICKET_KEY_AES_LEN),
+            count=TICKET_KEY_HMAC_LEN,
+        )
 
         lib.openssl_cleanse(
             buf_ptr.unsafe_bitcast[NoneType](), c_size_t(TICKET_KEY_TOTAL_LEN)
@@ -99,21 +109,31 @@ struct TicketKey(Copyable, Deinitable, Movable, Send):
         """
         if len(bytes) != TICKET_KEY_TOTAL_LEN:
             raise TlsError.INVALID_CONFIG
-        var name = Array[UInt8, TICKET_KEY_NAME_LEN](fill=UInt8(0))
-        var aes_key = Array[UInt8, TICKET_KEY_AES_LEN](fill=UInt8(0))
-        var hmac_key = Array[UInt8, TICKET_KEY_HMAC_LEN](fill=UInt8(0))
-        for i in range(TICKET_KEY_NAME_LEN):
-            name[i] = bytes[i]
-        for i in range(TICKET_KEY_AES_LEN):
-            aes_key[i] = bytes[TICKET_KEY_NAME_LEN + i]
-        for i in range(TICKET_KEY_HMAC_LEN):
-            hmac_key[i] = bytes[TICKET_KEY_NAME_LEN + TICKET_KEY_AES_LEN + i]
+        var name = Array[UInt8, TICKET_KEY_NAME_LEN](uninitialized=True)
+        var aes_key = Array[UInt8, TICKET_KEY_AES_LEN](uninitialized=True)
+        var hmac_key = Array[UInt8, TICKET_KEY_HMAC_LEN](uninitialized=True)
+        var src_imm = bytes.unsafe_ptr().as_imm()
+        unsafe_memcpy(
+            dest=Pointer(to=name[0]),
+            src=src_imm,
+            count=TICKET_KEY_NAME_LEN,
+        )
+        unsafe_memcpy(
+            dest=Pointer(to=aes_key[0]),
+            src=src_imm.unsafe_offset(TICKET_KEY_NAME_LEN),
+            count=TICKET_KEY_AES_LEN,
+        )
+        unsafe_memcpy(
+            dest=Pointer(to=hmac_key[0]),
+            src=src_imm.unsafe_offset(TICKET_KEY_NAME_LEN + TICKET_KEY_AES_LEN),
+            count=TICKET_KEY_HMAC_LEN,
+        )
         return Self(name^, aes_key^, hmac_key^)
 
     def name_matches(self, key_name: BytePtr) -> Bool:
         """Constant-time 16-byte key-name comparison via `perno.spi.constant_time_eq`.
         """
-        var candidate = Span[mut=False, UInt8, ImmUntrackedOrigin](
+        var candidate = Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_ptr=key_name.as_imm(), length=TICKET_KEY_NAME_LEN
         )
         return constant_time_eq(Span(self.name), candidate)
@@ -128,19 +148,19 @@ def _cleanse_ticket_key(ref lib: OpenSslLib, mut k: TicketKey):
     lib.openssl_cleanse(
         Pointer(to=k.name[0])
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         c_size_t(TICKET_KEY_NAME_LEN),
     )
     lib.openssl_cleanse(
         Pointer(to=k.aes_key[0])
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         c_size_t(TICKET_KEY_AES_LEN),
     )
     lib.openssl_cleanse(
         Pointer(to=k.hmac_key[0])
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         c_size_t(TICKET_KEY_HMAC_LEN),
     )
 
@@ -273,13 +293,13 @@ def _init_hmac_sha256(
         unsafe_from_ptr=digest_key.as_c_string_span()
         .ptr()
         .as_imm()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var val_ptr = (
         sha256_val.unsafe_ptr()
         .unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var params = Array[OsslParam, 2](fill=OsslParam())
     params[0] = OsslParam(
@@ -294,10 +314,12 @@ def _init_hmac_sha256(
     var hmac_ptr = (
         Pointer(to=key.hmac_key[0])
         .as_imm()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var params_ptr = (
-        Pointer(to=params[0]).as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        Pointer(to=params[0])
+        .as_imm()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var rc = lib.evp_mac_init(
         mac_ctx,
@@ -339,13 +361,16 @@ def handle_ticket_key_evp_cb(
             return c_int(-1)
 
         ref primary = snapshot.keys[0]
-        for i in range(TICKET_KEY_NAME_LEN):
-            key_name[unsafe_offset=i] = primary.name[i]
+        unsafe_memcpy(
+            dest=key_name,
+            src=Pointer(to=primary.name[0]).as_imm(),
+            count=TICKET_KEY_NAME_LEN,
+        )
 
         var aes_ptr = (
             Pointer(to=primary.aes_key[0])
             .as_imm()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var iv_imm = iv.as_imm()
         if (
@@ -382,7 +407,7 @@ def handle_ticket_key_evp_cb(
     var aes_ptr = (
         Pointer(to=matched.aes_key[0])
         .as_imm()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var iv_imm = iv.as_imm()
     if (

@@ -451,21 +451,21 @@ def drain_openssl_error_queue(
 def format_openssl_error_string(
     ossl_err: UInt64,
     err_error_string_n_fn: def(
-        c_ulong, MutPointer[c_char, MutUntrackedOrigin], c_size_t
+        c_ulong, MutPointer[c_char, MutUnsafeUntrackedOrigin], c_size_t
     ) thin abi("C") -> None,
 ) -> String:
     """Cold-path formatter calling `ERR_error_string_n(ossl_err, buf, 256)`."""
     if ossl_err == 0:
         return String()
     var buf = Array[c_char, 256](fill=c_char(0))
-    var ptr = Pointer(to=buf[0]).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ptr = Pointer(to=buf[0]).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     err_error_string_n_fn(c_ulong(ossl_err), ptr, c_size_t(256))
     var n = 0
     while n < 256 and buf[n] != c_char(0):
         n += 1
     if n == 0:
         return String()
-    var sp = Span[UInt8, MutUntrackedOrigin](
+    var sp = Span[UInt8, MutUnsafeUntrackedOrigin](
         unsafe_ptr=ptr.unsafe_bitcast[UInt8](), length=n
     )
     return String(StringSpan(unsafe_from_utf8=sp))

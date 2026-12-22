@@ -18,7 +18,7 @@ from perno_tls.ffi.openssl3 import TLS1_2_VERSION, TLS1_3_VERSION
 comptime KeylogCallbackFn = def(StringSpan) thin -> None
 
 
-enum TlsVersion(Comparable, Equatable, TrivialRegisterPassable, Writable):
+enum TlsVersion(Comparable, Writable):
     """Supported TLS protocol versions."""
 
     case TLS_1_2
@@ -33,6 +33,16 @@ enum TlsVersion(Comparable, Equatable, TrivialRegisterPassable, Writable):
                 return UInt16(TLS1_3_VERSION)
 
     @inline(.always)
+    def name(self) -> StaticString:
+        """Returns the zero-alloc OpenSSL/IANA protocol name (`"TLSv1.2"` / `"TLSv1.3"`).
+        """
+        match self:
+            case .TLS_1_2:
+                return "TLSv1.2"
+            case .TLS_1_3:
+                return "TLSv1.3"
+
+    @inline(.always)
     def to_openssl_proto_version(self) -> c_long:
         return c_long(self.wire_version())
 
@@ -44,10 +54,6 @@ enum TlsVersion(Comparable, Equatable, TrivialRegisterPassable, Writable):
         if version == Int(TLS1_3_VERSION):
             return Self.TLS_1_3
         return None
-
-    @inline(.always)
-    def __eq__(self, other: Self) -> Bool:
-        return self.wire_version() == other.wire_version()
 
     @inline(.always)
     def __lt__(self, other: Self) -> Bool:
@@ -73,15 +79,11 @@ enum TlsVersion(Comparable, Equatable, TrivialRegisterPassable, Writable):
                 writer.write("TlsVersion.TLS_1_3")
 
 
-enum TlsProtocolPreset(Equatable, TrivialRegisterPassable, Writable):
+enum TlsProtocolPreset(Writable):
     """Protocol version policy preset."""
 
     case DEFAULT
     case TLS_1_3_ONLY
-
-    @inline(.always)
-    def __eq__(self, other: Self) -> Bool:
-        return self._get_enum_discriminant() == other._get_enum_discriminant()
 
     def write_to(self, mut writer: Some[Writer]):
         match self:
@@ -91,16 +93,12 @@ enum TlsProtocolPreset(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("TlsProtocolPreset.TLS_1_3_ONLY")
 
 
-enum ClientAuthMode(Equatable, TrivialRegisterPassable, Writable):
+enum ClientAuthMode(Writable):
     """Server-side mTLS client certificate verification policy."""
 
     case NONE
     case OPTIONAL
     case REQUIRED
-
-    @inline(.always)
-    def __eq__(self, other: Self) -> Bool:
-        return self._get_enum_discriminant() == other._get_enum_discriminant()
 
     def write_to(self, mut writer: Some[Writer]):
         match self:
@@ -112,16 +110,12 @@ enum ClientAuthMode(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("ClientAuthMode.REQUIRED")
 
 
-enum TlsVerifyMode(Equatable, TrivialRegisterPassable, Writable):
+enum TlsVerifyMode(Writable):
     """Client-side peer certificate verification policy."""
 
     case FULL
     case CA_ONLY_NO_HOSTNAME
     case INSECURE_SKIP_VERIFY
-
-    @inline(.always)
-    def __eq__(self, other: Self) -> Bool:
-        return self._get_enum_discriminant() == other._get_enum_discriminant()
 
     def write_to(self, mut writer: Some[Writer]):
         match self:
@@ -133,15 +127,11 @@ enum TlsVerifyMode(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("TlsVerifyMode.INSECURE_SKIP_VERIFY")
 
 
-enum SessionCacheMode(Equatable, TrivialRegisterPassable, Writable):
+enum SessionCacheMode(Writable):
     """Client session cache concurrency mode across runtime shards."""
 
     case SHARED
     case SHARD_LOCAL
-
-    @inline(.always)
-    def __eq__(self, other: Self) -> Bool:
-        return self._get_enum_discriminant() == other._get_enum_discriminant()
 
     def write_to(self, mut writer: Some[Writer]):
         match self:
@@ -212,6 +202,7 @@ struct TlsConfig(Copyable, Deinitable, Movable, Send):
     var keylog_cb: Optional[KeylogCallbackFn]
     var tls12_cipher_list: String
     var tls13_ciphersuites: String
+    var enable_stats: Bool
 
     def __init__(
         out self,
@@ -230,6 +221,7 @@ struct TlsConfig(Copyable, Deinitable, Movable, Send):
         var tls13_ciphersuites: String = String(
             Self.DEFAULT_TLS13_CIPHERSUITES
         ),
+        enable_stats: Bool = False,
     ):
         self.preset = preset
         self.min_version = min_version
@@ -243,6 +235,7 @@ struct TlsConfig(Copyable, Deinitable, Movable, Send):
         self.keylog_cb = keylog_cb
         self.tls12_cipher_list = tls12_cipher_list^
         self.tls13_ciphersuites = tls13_ciphersuites^
+        self.enable_stats = enable_stats
 
     def __init__(out self, *, copy: Self):
         self.preset = copy.preset
@@ -257,6 +250,7 @@ struct TlsConfig(Copyable, Deinitable, Movable, Send):
         self.keylog_cb = copy.keylog_cb
         self.tls12_cipher_list = copy.tls12_cipher_list
         self.tls13_ciphersuites = copy.tls13_ciphersuites
+        self.enable_stats = copy.enable_stats
 
     def resolved_versions(
         self,
@@ -385,6 +379,7 @@ struct TlsClientConfig(Copyable, Deinitable, Movable, Send):
     var disable_sni: Bool
     var session_cache: SessionCacheConfig
     var tls_config: TlsConfig
+    var request_ocsp_staple: Bool
 
     def __init__(
         out self,
@@ -396,6 +391,7 @@ struct TlsClientConfig(Copyable, Deinitable, Movable, Send):
         disable_sni: Bool = False,
         session_cache: SessionCacheConfig = SessionCacheConfig(),
         var tls_config: TlsConfig = TlsConfig(),
+        request_ocsp_staple: Bool = True,
     ):
         self.verify_mode = verify_mode
         self.root_store = root_store^
@@ -404,6 +400,7 @@ struct TlsClientConfig(Copyable, Deinitable, Movable, Send):
         self.disable_sni = disable_sni
         self.session_cache = session_cache
         self.tls_config = tls_config^
+        self.request_ocsp_staple = request_ocsp_staple
 
     def __init__(out self, *, copy: Self):
         self.verify_mode = copy.verify_mode
@@ -413,6 +410,7 @@ struct TlsClientConfig(Copyable, Deinitable, Movable, Send):
         self.disable_sni = copy.disable_sni
         self.session_cache = copy.session_cache
         self.tls_config = copy.tls_config.copy()
+        self.request_ocsp_staple = copy.request_ocsp_staple
 
     def validate(self) raises TlsError:
         self.tls_config.validate()

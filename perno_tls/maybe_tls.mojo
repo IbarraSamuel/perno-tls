@@ -26,6 +26,7 @@ from perno.spi import (
     iovec,
 )
 from perno_tls._compat import downcast, forget_deinit, rebind_var
+from perno_tls.certs import OcspResponse
 from perno_tls.config import TlsVersion
 from perno_tls.error import TlsError, TlsErrorContext
 from perno_tls.session import TlsConnectionInfo
@@ -40,8 +41,90 @@ from perno_tls.stream import (
     _compute_deadline_ns,
     _drop_mov,
     _read_with_ctrl,
+    _reborrow_bytes,
+    _reborrow_str,
     _write_with_ctrl,
 )
+
+
+def _write_chain_plain_fallback[
+    W: AsyncWrite & Movable, I: Io
+](
+    mut stream: W,
+    mut io: I,
+    mut chain: BufChain,
+    eff_timeout: Optional[Duration],
+    stop_token: StopToken,
+) raises IoError -> Int:
+    """Shared plaintext `BufChain` fallback loop for `MaybeTlsStream` & `MaybeTlsWriteHalf`.
+    """
+    var deadline_ns = _compute_deadline_ns(io, eff_timeout)
+    var total = 0
+    var iovs = Array[iovec, 16](fill=iovec())
+    var iov_ptr = Pointer(to=iovs[0]).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    while not chain.is_empty():
+        var cnt = chain.fill_iovecs(iov_ptr, 16)
+        if cnt == 0:
+            break
+        var idx = 0
+        while idx < cnt:
+            var seg_len = Int(iovs[idx].iov_len)
+            if seg_len <= 0:
+                idx += 1
+                continue
+            guard case .some(base) = iovs[idx].iov_base else:
+                idx += 1
+                continue
+            var seg_ptr = (
+                base.unsafe_bitcast[UInt8]()
+                .as_imm()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+            )
+            var seg_off = 0
+            while seg_off < seg_len:
+                if stop_token.stop_requested():
+                    raise IoError.STOPPED
+                var sub = Span[UInt8, ImmUnsafeUntrackedOrigin](
+                    unsafe_ptr=seg_ptr.unsafe_offset(seg_off),
+                    length=seg_len - seg_off,
+                )
+                var n = _write_with_ctrl(
+                    stream, io, sub, deadline_ns, stop_token
+                )
+                if n == 0:
+                    raise IoError.EOF
+                seg_off += n
+                total += n
+                chain.advance(n)
+            idx += 1
+    return total
+
+
+def _write_vectored_plain_fallback[
+    W: AsyncWrite & Movable, I: Io
+](mut stream: W, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+    """Shared plaintext single-segment vectored fallback for `MaybeTlsStream` & `MaybeTlsWriteHalf`.
+    """
+    for i in range(len(iovs)):
+        var seg_len = Int(iovs[i].iov_len)
+        if seg_len <= 0:
+            continue
+        guard case .some(base) = iovs[i].iov_base else:
+            continue
+        var seg_ptr = (
+            base.unsafe_bitcast[UInt8]()
+            .as_imm()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+        )
+        return stream.write(
+            io,
+            Span[UInt8, ImmUnsafeUntrackedOrigin](
+                unsafe_ptr=seg_ptr, length=seg_len
+            ),
+        )
+    return 0
 
 
 struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
@@ -169,19 +252,8 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
         """Returns the negotiated ALPN protocol without heap allocation."""
         if not self._is_tls:
             return None
-        guard case .some(alpn) = (
+        return _reborrow_str[self_life](
             self._tls.unsafe_ptr().as_imm()[].selected_alpn()
-        ) else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=alpn.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=alpn.byte_length(),
-                )
-            )
         )
 
     @inline(.always)
@@ -191,20 +263,29 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
         """Returns the negotiated SNI hostname without heap allocation."""
         if not self._is_tls:
             return None
-        guard case .some(sni) = (
+        return _reborrow_str[self_life](
             self._tls.unsafe_ptr().as_imm()[].server_name()
-        ) else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=sni.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=sni.byte_length(),
-                )
-            )
         )
+
+    @inline(.always)
+    def cipher_name[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
+        """Returns the negotiated TLS cipher suite name without heap allocation.
+        """
+        if not self._is_tls:
+            return None
+        return _reborrow_str[self_life](
+            self._tls.unsafe_ptr().as_imm()[].cipher_name()
+        )
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        """Returns `True` if TLS and peer certificate was presented and verified cleanly (zero alloc).
+        """
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].peer_verified()
+        return False
 
     @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
@@ -213,10 +294,31 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
         return None
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].protocol_version_name()
+        return None
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         if self._is_tls:
             return self._tls.unsafe_ptr()[].is_resumed()
         return False
+
+    @inline(.always)
+    def peer_ocsp_response_bytes[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[Span[UInt8, self_life]]:
+        if not self._is_tls:
+            return None
+        return _reborrow_bytes[self_life](
+            self._tls.unsafe_ptr().as_imm()[].peer_ocsp_response_bytes()
+        )
+
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].peer_ocsp_response()
+        return None
 
     @inline(.always)
     def set_io_timeout(mut self, timeout: Optional[Duration]):
@@ -227,42 +329,36 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
     @inline(.always)
     def fd(self) -> Int32 where Self.S == TcpStream:
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsStream[TcpStream]]()[]
-                .fd()
-            )
-        return self._plain.unsafe_ptr().unsafe_bitcast[TcpStream]()[].fd
+            return rebind[
+                ImmPointer[TlsStream[TcpStream], origin_of(self._tls)]
+            ](self._tls.unsafe_ptr().as_imm())[].fd()
+        return rebind[ImmPointer[TcpStream, origin_of(self._plain)]](
+            self._plain.unsafe_ptr().as_imm()
+        )[].fd
 
     @inline(.always)
     def peer_addr[
         I: Io
     ](self, mut io: I) raises IoError -> SockAddr where Self.S == TcpStream:
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsStream[TcpStream]]()[]
-                .peer_addr(io)
-            )
-        return (
-            self._plain.unsafe_ptr().unsafe_bitcast[TcpStream]()[].peer_addr(io)
-        )
+            return rebind[
+                ImmPointer[TlsStream[TcpStream], origin_of(self._tls)]
+            ](self._tls.unsafe_ptr().as_imm())[].peer_addr(io)
+        return rebind[ImmPointer[TcpStream, origin_of(self._plain)]](
+            self._plain.unsafe_ptr().as_imm()
+        )[].peer_addr(io)
 
     @inline(.always)
     def local_addr[
         I: Io
     ](self, mut io: I) raises IoError -> SockAddr where Self.S == TcpStream:
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsStream[TcpStream]]()[]
-                .local_addr(io)
-            )
-        return (
-            self._plain.unsafe_ptr()
-            .unsafe_bitcast[TcpStream]()[]
-            .local_addr(io)
-        )
+            return rebind[
+                ImmPointer[TlsStream[TcpStream], origin_of(self._tls)]
+            ](self._tls.unsafe_ptr().as_imm())[].local_addr(io)
+        return rebind[ImmPointer[TcpStream, origin_of(self._plain)]](
+            self._plain.unsafe_ptr().as_imm()
+        )[].local_addr(io)
 
     @inline(.always)
     def read[
@@ -403,17 +499,13 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
             )
         var eff_timeout = timeout if timeout else self._io_timeout
         comptime if Self.S == TcpStream:
-            return (
+            return rebind[MutPointer[TcpStream, origin_of(self._plain)]](
                 self._plain.unsafe_ptr()
-                .unsafe_bitcast[TcpStream]()[]
-                .write_chain_with(io, chain, eff_timeout, stop_token)
-            )
+            )[].write_chain_with(io, chain, eff_timeout, stop_token)
         elif Self.S == UnixStream:
-            return (
+            return rebind[MutPointer[UnixStream, origin_of(self._plain)]](
                 self._plain.unsafe_ptr()
-                .unsafe_bitcast[UnixStream]()[]
-                .write_chain_with(io, chain, eff_timeout, stop_token)
-            )
+            )[].write_chain_with(io, chain, eff_timeout, stop_token)
         comptime if conforms_to(Self.S, AsyncWriteVectored):
             if not eff_timeout and not stop_token.stop_possible():
                 return (
@@ -421,52 +513,9 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
                     .unsafe_bitcast[downcast[Self.S, AsyncWriteVectored]]()[]
                     .write_chain(io, chain)
                 )
-        var deadline_ns = _compute_deadline_ns(io, eff_timeout)
-        var total = 0
-        var iovs = Array[iovec, 16](fill=iovec())
-        var iov_ptr = Pointer(to=iovs[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        while not chain.is_empty():
-            var cnt = chain.fill_iovecs(iov_ptr, 16)
-            if cnt == 0:
-                break
-            var idx = 0
-            while idx < cnt:
-                var seg_len = Int(iovs[idx].iov_len)
-                if seg_len <= 0:
-                    idx += 1
-                    continue
-                guard case .some(base) = iovs[idx].iov_base else:
-                    idx += 1
-                    continue
-                var seg_ptr = (
-                    base.unsafe_bitcast[UInt8]()
-                    .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
-                )
-                var seg_off = 0
-                while seg_off < seg_len:
-                    if stop_token.stop_requested():
-                        raise IoError.STOPPED
-                    var sub = Span[UInt8, ImmUntrackedOrigin](
-                        unsafe_ptr=seg_ptr.unsafe_offset(seg_off),
-                        length=seg_len - seg_off,
-                    )
-                    var n = _write_with_ctrl(
-                        self._plain.unsafe_ptr()[],
-                        io,
-                        sub,
-                        deadline_ns,
-                        stop_token,
-                    )
-                    if n == 0:
-                        raise IoError.EOF
-                    seg_off += n
-                    total += n
-                    chain.advance(n)
-                idx += 1
-        return total
+        return _write_chain_plain_fallback(
+            self._plain.unsafe_ptr()[], io, chain, eff_timeout, stop_token
+        )
 
     def write_vectored[
         I: Io
@@ -476,35 +525,16 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
         if self._is_tls:
             return self._tls.unsafe_ptr()[].write_vectored(io, iovs)
         comptime if Self.S == TcpStream:
-            return (
+            return rebind[MutPointer[TcpStream, origin_of(self._plain)]](
                 self._plain.unsafe_ptr()
-                .unsafe_bitcast[TcpStream]()[]
-                .write_vectored_with(io, iovs, self._io_timeout, StopToken())
-            )
+            )[].write_vectored_with(io, iovs, self._io_timeout, StopToken())
         comptime if conforms_to(Self.S, AsyncWriteVectored):
             return (
                 self._plain.unsafe_ptr()
                 .unsafe_bitcast[downcast[Self.S, AsyncWriteVectored]]()[]
                 .write_vectored(io, iovs)
             )
-        for i in range(len(iovs)):
-            var seg_len = Int(iovs[i].iov_len)
-            if seg_len <= 0:
-                continue
-            guard case .some(base) = iovs[i].iov_base else:
-                continue
-            var seg_ptr = (
-                base.unsafe_bitcast[UInt8]()
-                .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
-            )
-            return self.write(
-                io,
-                Span[UInt8, ImmUntrackedOrigin](
-                    unsafe_ptr=seg_ptr, length=seg_len
-                ),
-            )
-        return 0
+        return _write_vectored_plain_fallback(self, io, iovs)
 
     def probe_idle_healthy[
         I: Io
@@ -513,15 +543,16 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
 
         Works identically for both `Plain` and `Tls` variants across live OS
         proactors and `SimProactor` DST (zero allocations, zero `poll()`/sleep).
+        Invariant: if unsolicited application data was present and this returns
+        `False`, 1 byte has been consumed; callers must discard/close the
+        connection whenever `probe_idle_healthy` returns `False`.
         """
         if self._closed:
             return False
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsStream[TcpStream]]()[]
-                .probe_idle_healthy(io)
-            )
+            return rebind[
+                MutPointer[TlsStream[TcpStream], origin_of(self._tls)]
+            ](self._tls.unsafe_ptr())[].probe_idle_healthy(io)
         if self._plain_eof:
             return False
         var fd = self.fd()
@@ -531,7 +562,7 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
         try:
             var n = io.io_try_recv(
                 fd,
-                Pointer(to=b[0]).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=b[0]).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 1,
             )
             if n == 0:
@@ -552,12 +583,14 @@ struct MaybeTlsStream[S: AsyncRead & AsyncWrite & Movable](
             return
         self._closed = True
         if self._is_tls:
-            self._tls.unsafe_ptr().unsafe_bitcast[
-                TlsStream[TcpStream]
-            ]()[].abort_sync()
+            rebind[MutPointer[TlsStream[TcpStream], origin_of(self._tls)]](
+                self._tls.unsafe_ptr()
+            )[].abort_sync()
         else:
             comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-                var tcp = self._plain.unsafe_ptr().unsafe_bitcast[TcpStream]()
+                var tcp = rebind[MutPointer[TcpStream, origin_of(self._plain)]](
+                    self._plain.unsafe_ptr()
+                )
                 if not tcp[]._closed and tcp[].fd >= 0:
                     _ = external_call["close", c_int](c_int(tcp[].fd))
                     tcp[]._closed = True
@@ -719,12 +752,34 @@ struct MaybeTlsStreamHandle[
         return self._ptr.as_imm()[].server_name()
 
     @inline(.always)
+    def cipher_name(self) -> Optional[StringSpan[ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].cipher_name()
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        return self._ptr[].peer_verified()
+
+    @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
         return self._ptr[].protocol_version()
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        return self._ptr[].protocol_version_name()
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         return self._ptr[].is_resumed()
+
+    @inline(.always)
+    def peer_ocsp_response_bytes(
+        self,
+    ) -> Optional[Span[UInt8, ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].peer_ocsp_response_bytes()
+
+    @inline(.always)
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        return self._ptr[].peer_ocsp_response()
 
     @inline(.always)
     def set_io_timeout(self, timeout: Optional[Duration]):
@@ -1006,19 +1061,8 @@ struct MaybeTlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         if not self._is_tls:
             return None
-        guard case .some(alpn) = (
+        return _reborrow_str[self_life](
             self._tls.unsafe_ptr().as_imm()[].selected_alpn()
-        ) else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=alpn.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=alpn.byte_length(),
-                )
-            )
         )
 
     @inline(.always)
@@ -1027,20 +1071,25 @@ struct MaybeTlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         if not self._is_tls:
             return None
-        guard case .some(sni) = (
+        return _reborrow_str[self_life](
             self._tls.unsafe_ptr().as_imm()[].server_name()
-        ) else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=sni.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=sni.byte_length(),
-                )
-            )
         )
+
+    @inline(.always)
+    def cipher_name[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
+        if not self._is_tls:
+            return None
+        return _reborrow_str[self_life](
+            self._tls.unsafe_ptr().as_imm()[].cipher_name()
+        )
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].peer_verified()
+        return False
 
     @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
@@ -1049,10 +1098,31 @@ struct MaybeTlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         return None
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].protocol_version_name()
+        return None
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         if self._is_tls:
             return self._tls.unsafe_ptr()[].is_resumed()
         return False
+
+    @inline(.always)
+    def peer_ocsp_response_bytes[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[Span[UInt8, self_life]]:
+        if not self._is_tls:
+            return None
+        return _reborrow_bytes[self_life](
+            self._tls.unsafe_ptr().as_imm()[].peer_ocsp_response_bytes()
+        )
+
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].peer_ocsp_response()
+        return None
 
     @inline(.always)
     def set_io_timeout(mut self, timeout: Optional[Duration]):
@@ -1065,12 +1135,15 @@ struct MaybeTlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         self,
     ) -> Int32 where Self.R == OwnedReadHalf and Self.W == OwnedWriteHalf:
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsReadHalf[OwnedReadHalf, OwnedWriteHalf]]()[]
-                .fd()
-            )
-        return self._plain.unsafe_ptr().unsafe_bitcast[OwnedReadHalf]()[].fd
+            return rebind[
+                ImmPointer[
+                    TlsReadHalf[OwnedReadHalf, OwnedWriteHalf],
+                    origin_of(self._tls),
+                ]
+            ](self._tls.unsafe_ptr().as_imm())[].fd()
+        return rebind[ImmPointer[OwnedReadHalf, origin_of(self._plain)]](
+            self._plain.unsafe_ptr().as_imm()
+        )[].fd
 
     @inline(.always)
     def peer_addr[
@@ -1079,16 +1152,15 @@ struct MaybeTlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         Self.R == OwnedReadHalf and Self.W == OwnedWriteHalf
     ):
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsReadHalf[OwnedReadHalf, OwnedWriteHalf]]()[]
-                .peer_addr(io)
-            )
-        return (
-            self._plain.unsafe_ptr()
-            .unsafe_bitcast[OwnedReadHalf]()[]
-            .peer_addr(io)
-        )
+            return rebind[
+                ImmPointer[
+                    TlsReadHalf[OwnedReadHalf, OwnedWriteHalf],
+                    origin_of(self._tls),
+                ]
+            ](self._tls.unsafe_ptr().as_imm())[].peer_addr(io)
+        return rebind[ImmPointer[OwnedReadHalf, origin_of(self._plain)]](
+            self._plain.unsafe_ptr().as_imm()
+        )[].peer_addr(io)
 
     @inline(.always)
     def local_addr[
@@ -1097,16 +1169,15 @@ struct MaybeTlsReadHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         Self.R == OwnedReadHalf and Self.W == OwnedWriteHalf
     ):
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsReadHalf[OwnedReadHalf, OwnedWriteHalf]]()[]
-                .local_addr(io)
-            )
-        return (
-            self._plain.unsafe_ptr()
-            .unsafe_bitcast[OwnedReadHalf]()[]
-            .local_addr(io)
-        )
+            return rebind[
+                ImmPointer[
+                    TlsReadHalf[OwnedReadHalf, OwnedWriteHalf],
+                    origin_of(self._tls),
+                ]
+            ](self._tls.unsafe_ptr().as_imm())[].local_addr(io)
+        return rebind[ImmPointer[OwnedReadHalf, origin_of(self._plain)]](
+            self._plain.unsafe_ptr().as_imm()
+        )[].local_addr(io)
 
     @inline(.always)
     def read[
@@ -1328,19 +1399,8 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         if not self._is_tls:
             return None
-        guard case .some(alpn) = (
+        return _reborrow_str[self_life](
             self._tls.unsafe_ptr().as_imm()[].selected_alpn()
-        ) else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=alpn.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=alpn.byte_length(),
-                )
-            )
         )
 
     @inline(.always)
@@ -1349,20 +1409,25 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
     ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
         if not self._is_tls:
             return None
-        guard case .some(sni) = (
+        return _reborrow_str[self_life](
             self._tls.unsafe_ptr().as_imm()[].server_name()
-        ) else:
-            return None
-        return Optional(
-            StringSpan[self_life](
-                unsafe_from_utf8=Span[UInt8, self_life](
-                    unsafe_ptr=sni.as_bytes()
-                    .unsafe_ptr()
-                    .unsafe_origin_cast[self_life](),
-                    length=sni.byte_length(),
-                )
-            )
         )
+
+    @inline(.always)
+    def cipher_name[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
+        if not self._is_tls:
+            return None
+        return _reborrow_str[self_life](
+            self._tls.unsafe_ptr().as_imm()[].cipher_name()
+        )
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].peer_verified()
+        return False
 
     @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
@@ -1371,10 +1436,31 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         return None
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].protocol_version_name()
+        return None
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         if self._is_tls:
             return self._tls.unsafe_ptr()[].is_resumed()
         return False
+
+    @inline(.always)
+    def peer_ocsp_response_bytes[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[Span[UInt8, self_life]]:
+        if not self._is_tls:
+            return None
+        return _reborrow_bytes[self_life](
+            self._tls.unsafe_ptr().as_imm()[].peer_ocsp_response_bytes()
+        )
+
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        if self._is_tls:
+            return self._tls.unsafe_ptr()[].peer_ocsp_response()
+        return None
 
     @inline(.always)
     def set_io_timeout(mut self, timeout: Optional[Duration]):
@@ -1387,12 +1473,15 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         self,
     ) -> Int32 where Self.R == OwnedReadHalf and Self.W == OwnedWriteHalf:
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf]]()[]
-                .fd()
-            )
-        return self._plain.unsafe_ptr().unsafe_bitcast[OwnedWriteHalf]()[].fd
+            return rebind[
+                ImmPointer[
+                    TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf],
+                    origin_of(self._tls),
+                ]
+            ](self._tls.unsafe_ptr().as_imm())[].fd()
+        return rebind[ImmPointer[OwnedWriteHalf, origin_of(self._plain)]](
+            self._plain.unsafe_ptr().as_imm()
+        )[].fd
 
     @inline(.always)
     def peer_addr[
@@ -1401,16 +1490,15 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         Self.R == OwnedReadHalf and Self.W == OwnedWriteHalf
     ):
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf]]()[]
-                .peer_addr(io)
-            )
-        return (
-            self._plain.unsafe_ptr()
-            .unsafe_bitcast[OwnedWriteHalf]()[]
-            .peer_addr(io)
-        )
+            return rebind[
+                ImmPointer[
+                    TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf],
+                    origin_of(self._tls),
+                ]
+            ](self._tls.unsafe_ptr().as_imm())[].peer_addr(io)
+        return rebind[ImmPointer[OwnedWriteHalf, origin_of(self._plain)]](
+            self._plain.unsafe_ptr().as_imm()
+        )[].peer_addr(io)
 
     @inline(.always)
     def local_addr[
@@ -1419,16 +1507,15 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         Self.R == OwnedReadHalf and Self.W == OwnedWriteHalf
     ):
         if self._is_tls:
-            return (
-                self._tls.unsafe_ptr()
-                .unsafe_bitcast[TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf]]()[]
-                .local_addr(io)
-            )
-        return (
-            self._plain.unsafe_ptr()
-            .unsafe_bitcast[OwnedWriteHalf]()[]
-            .local_addr(io)
-        )
+            return rebind[
+                ImmPointer[
+                    TlsWriteHalf[OwnedReadHalf, OwnedWriteHalf],
+                    origin_of(self._tls),
+                ]
+            ](self._tls.unsafe_ptr().as_imm())[].local_addr(io)
+        return rebind[ImmPointer[OwnedWriteHalf, origin_of(self._plain)]](
+            self._plain.unsafe_ptr().as_imm()
+        )[].local_addr(io)
 
     @inline(.always)
     def write[
@@ -1522,11 +1609,9 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
             )
         var eff_timeout = timeout if timeout else self._io_timeout
         comptime if Self.W == OwnedWriteHalf:
-            return (
+            return rebind[MutPointer[OwnedWriteHalf, origin_of(self._plain)]](
                 self._plain.unsafe_ptr()
-                .unsafe_bitcast[OwnedWriteHalf]()[]
-                .write_chain_with(io, chain, eff_timeout, stop_token)
-            )
+            )[].write_chain_with(io, chain, eff_timeout, stop_token)
         comptime if conforms_to(Self.W, AsyncWriteVectored):
             if not eff_timeout and not stop_token.stop_possible():
                 return (
@@ -1534,52 +1619,9 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
                     .unsafe_bitcast[downcast[Self.W, AsyncWriteVectored]]()[]
                     .write_chain(io, chain)
                 )
-        var deadline_ns = _compute_deadline_ns(io, eff_timeout)
-        var total = 0
-        var iovs = Array[iovec, 16](fill=iovec())
-        var iov_ptr = Pointer(to=iovs[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        while not chain.is_empty():
-            var cnt = chain.fill_iovecs(iov_ptr, 16)
-            if cnt == 0:
-                break
-            var idx = 0
-            while idx < cnt:
-                var seg_len = Int(iovs[idx].iov_len)
-                if seg_len <= 0:
-                    idx += 1
-                    continue
-                guard case .some(base) = iovs[idx].iov_base else:
-                    idx += 1
-                    continue
-                var seg_ptr = (
-                    base.unsafe_bitcast[UInt8]()
-                    .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
-                )
-                var seg_off = 0
-                while seg_off < seg_len:
-                    if stop_token.stop_requested():
-                        raise IoError.STOPPED
-                    var sub = Span[UInt8, ImmUntrackedOrigin](
-                        unsafe_ptr=seg_ptr.unsafe_offset(seg_off),
-                        length=seg_len - seg_off,
-                    )
-                    var n = _write_with_ctrl(
-                        self._plain.unsafe_ptr()[],
-                        io,
-                        sub,
-                        deadline_ns,
-                        stop_token,
-                    )
-                    if n == 0:
-                        raise IoError.EOF
-                    seg_off += n
-                    total += n
-                    chain.advance(n)
-                idx += 1
-        return total
+        return _write_chain_plain_fallback(
+            self._plain.unsafe_ptr()[], io, chain, eff_timeout, stop_token
+        )
 
     def write_vectored[
         I: Io
@@ -1587,35 +1629,16 @@ struct MaybeTlsWriteHalf[R: AsyncRead & Movable, W: AsyncWrite & Movable](
         if self._is_tls:
             return self._tls.unsafe_ptr()[].write_vectored(io, iovs)
         comptime if Self.W == OwnedWriteHalf:
-            return (
+            return rebind[MutPointer[OwnedWriteHalf, origin_of(self._plain)]](
                 self._plain.unsafe_ptr()
-                .unsafe_bitcast[OwnedWriteHalf]()[]
-                .write_vectored_with(io, iovs, self._io_timeout, StopToken())
-            )
+            )[].write_vectored_with(io, iovs, self._io_timeout, StopToken())
         comptime if conforms_to(Self.W, AsyncWriteVectored):
             return (
                 self._plain.unsafe_ptr()
                 .unsafe_bitcast[downcast[Self.W, AsyncWriteVectored]]()[]
                 .write_vectored(io, iovs)
             )
-        for i in range(len(iovs)):
-            var seg_len = Int(iovs[i].iov_len)
-            if seg_len <= 0:
-                continue
-            guard case .some(base) = iovs[i].iov_base else:
-                continue
-            var seg_ptr = (
-                base.unsafe_bitcast[UInt8]()
-                .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
-            )
-            return self.write(
-                io,
-                Span[UInt8, ImmUntrackedOrigin](
-                    unsafe_ptr=seg_ptr, length=seg_len
-                ),
-            )
-        return 0
+        return _write_vectored_plain_fallback(self, io, iovs)
 
     @inline(.always)
     def flush[I: Io](mut self, mut io: I) raises IoError:
@@ -1741,12 +1764,34 @@ struct MaybeTlsReadHalfHandle[
         return self._ptr.as_imm()[].server_name()
 
     @inline(.always)
+    def cipher_name(self) -> Optional[StringSpan[ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].cipher_name()
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        return self._ptr[].peer_verified()
+
+    @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
         return self._ptr[].protocol_version()
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        return self._ptr[].protocol_version_name()
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         return self._ptr[].is_resumed()
+
+    @inline(.always)
+    def peer_ocsp_response_bytes(
+        self,
+    ) -> Optional[Span[UInt8, ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].peer_ocsp_response_bytes()
+
+    @inline(.always)
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        return self._ptr[].peer_ocsp_response()
 
     @inline(.always)
     def set_io_timeout(self, timeout: Optional[Duration]):
@@ -1844,12 +1889,34 @@ struct MaybeTlsWriteHalfHandle[
         return self._ptr.as_imm()[].server_name()
 
     @inline(.always)
+    def cipher_name(self) -> Optional[StringSpan[ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].cipher_name()
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        return self._ptr[].peer_verified()
+
+    @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
         return self._ptr[].protocol_version()
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        return self._ptr[].protocol_version_name()
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         return self._ptr[].is_resumed()
+
+    @inline(.always)
+    def peer_ocsp_response_bytes(
+        self,
+    ) -> Optional[Span[UInt8, ImmOrigin(Self.origin)]]:
+        return self._ptr.as_imm()[].peer_ocsp_response_bytes()
+
+    @inline(.always)
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        return self._ptr[].peer_ocsp_response()
 
     @inline(.always)
     def set_io_timeout(self, timeout: Optional[Duration]):

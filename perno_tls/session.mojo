@@ -16,12 +16,14 @@ from std.memory import (
     ThinAllocation,
     alloc,
     dealloc,
+    unsafe_memcpy,
 )
 
 from perno.spi import Io, Send, WallClock
 from perno_tls._compat import forget_deinit
 from perno_tls.backend.`trait` import BioHandle, SslCtxHandle, SslHandle
 from perno_tls.backend.openssl3 import OpenSsl3Backend
+from perno_tls.certs import OcspResponse
 from perno_tls.config import TlsConfig, TlsVerifyMode, TlsVersion
 from perno_tls.context import (
     AcceptorSnapshotGuard,
@@ -45,6 +47,7 @@ from perno_tls.ffi.openssl3 import (
     BIO_CTRL_INFO,
     BIO_C_SHUTDOWN_WR,
     OPENSSL_C_INT_MAX,
+    SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP,
     SSL_ERROR_NONE,
     SSL_ERROR_SSL,
     SSL_ERROR_SYSCALL,
@@ -61,6 +64,8 @@ from perno_tls.ffi.openssl3 import (
     Opaque,
     OpenSslLib,
 )
+from perno_tls.session_cache import SessionCache
+from perno_tls.stats import TlsStatsCollector
 
 
 # OpenSSL 3.x SSL reason codes from `sslerr.h`
@@ -220,19 +225,21 @@ struct BioPair(Deinitable, Movable):
         )
 
     @inline(.always)
-    def net_read_view(self) -> Span[UInt8, ImmUntrackedOrigin]:
+    def net_read_view(self) -> Span[UInt8, ImmUnsafeUntrackedOrigin]:
         """Returns a zero-copy contiguous read slice of encrypted bytes in `network_bio`.
         """
         if self._freed:
-            return Span[UInt8, ImmUntrackedOrigin]()
+            return Span[UInt8, ImmUnsafeUntrackedOrigin]()
         var ptr_opt: Optional[BytePtr] = None
-        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var n = Int(self._backend.lib().bio_nread0(self.network_bio, pp))
         if n <= 0:
-            return Span[UInt8, ImmUntrackedOrigin]()
+            return Span[UInt8, ImmUnsafeUntrackedOrigin]()
         guard case .some(ptr) = ptr_opt else:
-            return Span[UInt8, ImmUntrackedOrigin]()
-        return Span[UInt8, ImmUntrackedOrigin](
+            return Span[UInt8, ImmUnsafeUntrackedOrigin]()
+        return Span[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_ptr=ptr.as_imm(), length=n
         )
 
@@ -248,7 +255,7 @@ struct BioPair(Deinitable, Movable):
             var step = rem if rem <= OPENSSL_C_INT_MAX else OPENSSL_C_INT_MAX
             var ptr_opt: Optional[BytePtr] = None
             var pp = Pointer(to=ptr_opt).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var taken = Int(lib.bio_nread(self.network_bio, pp, c_int(step)))
             if taken <= 0:
@@ -256,19 +263,23 @@ struct BioPair(Deinitable, Movable):
             rem -= taken
 
     @inline(.always)
-    def net_write_view(mut self) -> Span[mut=True, UInt8, MutUntrackedOrigin]:
+    def net_write_view(
+        mut self,
+    ) -> Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]:
         """Returns a zero-copy mutable ring slice in `network_bio` for incoming ciphertext.
         """
         if self._freed:
-            return Span[mut=True, UInt8, MutUntrackedOrigin]()
+            return Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]()
         var ptr_opt: Optional[BytePtr] = None
-        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var n = Int(self._backend.lib().bio_nwrite0(self.network_bio, pp))
         if n <= 0:
-            return Span[mut=True, UInt8, MutUntrackedOrigin]()
+            return Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]()
         guard case .some(ptr) = ptr_opt else:
-            return Span[mut=True, UInt8, MutUntrackedOrigin]()
-        return Span[mut=True, UInt8, MutUntrackedOrigin](
+            return Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]()
+        return Span[mut=True, UInt8, MutUnsafeUntrackedOrigin](
             unsafe_ptr=ptr, length=n
         )
 
@@ -281,7 +292,9 @@ struct BioPair(Deinitable, Movable):
         ref lib = self._backend.lib()
         var step = n if n <= OPENSSL_C_INT_MAX else OPENSSL_C_INT_MAX
         var ptr_opt: Optional[BytePtr] = None
-        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         _ = lib.bio_nwrite(self.network_bio, pp, c_int(step))
 
     @inline(.always)
@@ -377,18 +390,33 @@ struct TlsIoStep(Defaultable, Equatable, TrivialRegisterPassable, Writable):
         return self.err
 
     def write_to(self, mut writer: Some[Writer]):
-        if self.kind == Self._KIND_DONE:
-            writer.write("TlsIoStep.DONE")
-        elif self.kind == Self._KIND_BYTES:
-            writer.write("TlsIoStep.BYTES(", self.bytes, ")")
-        elif self.kind == Self._KIND_WANT_READ:
-            writer.write("TlsIoStep.WANT_READ")
-        elif self.kind == Self._KIND_WANT_WRITE:
-            writer.write("TlsIoStep.WANT_WRITE")
-        elif self.kind == Self._KIND_EOF:
-            writer.write("TlsIoStep.EOF")
-        else:
-            writer.write("TlsIoStep.ERROR(", self.err, ")")
+        match self.kind:
+            case == Self._KIND_DONE:
+                writer.write("TlsIoStep.DONE")
+            case == Self._KIND_BYTES:
+                writer.write("TlsIoStep.BYTES(", self.bytes, ")")
+            case == Self._KIND_WANT_READ:
+                writer.write("TlsIoStep.WANT_READ")
+            case == Self._KIND_WANT_WRITE:
+                writer.write("TlsIoStep.WANT_WRITE")
+            case == Self._KIND_EOF:
+                writer.write("TlsIoStep.EOF")
+            case _:
+                writer.write("TlsIoStep.ERROR(", self.err, ")")
+
+
+@inline(.always)
+def _clone_bytes(src: Span[UInt8, _]) -> List[UInt8]:
+    var n = len(src)
+    if n == 0:
+        return List[UInt8]()
+    var out = List[UInt8](length=n, fill=UInt8(0))
+    unsafe_memcpy(
+        dest=out.unsafe_ptr(),
+        src=src.unsafe_ptr().as_imm(),
+        count=n,
+    )
+    return out^
 
 
 struct TlsConnectionInfo(Copyable, Deinitable, Movable, Send, Writable):
@@ -405,6 +433,7 @@ struct TlsConnectionInfo(Copyable, Deinitable, Movable, Send, Writable):
     var peer_cert_chain_der: List[List[UInt8]]
     var peer_subject: Optional[String]
     var peer_issuer: Optional[String]
+    var peer_ocsp_response: Optional[OcspResponse]
 
     def __init__(
         out self,
@@ -418,6 +447,7 @@ struct TlsConnectionInfo(Copyable, Deinitable, Movable, Send, Writable):
         var peer_subject: Optional[String],
         var peer_issuer: Optional[String],
         var peer_cert_chain_der: List[List[UInt8]] = List[List[UInt8]](),
+        var peer_ocsp_response: Optional[OcspResponse] = None,
     ):
         self.version = version
         self.cipher_name = cipher_name^
@@ -429,6 +459,7 @@ struct TlsConnectionInfo(Copyable, Deinitable, Movable, Send, Writable):
         self.peer_cert_chain_der = peer_cert_chain_der^
         self.peer_subject = peer_subject^
         self.peer_issuer = peer_issuer^
+        self.peer_ocsp_response = peer_ocsp_response^
 
     def __init__(out self, *, copy: Self):
         self.version = copy.version
@@ -438,22 +469,19 @@ struct TlsConnectionInfo(Copyable, Deinitable, Movable, Send, Writable):
         self.resumed = copy.resumed
         self.peer_verified = copy.peer_verified
         if case .some(ref der) = copy.peer_cert_der:
-            var cloned = List[UInt8](capacity=len(der))
-            for i in range(len(der)):
-                cloned.append(der[i])
-            self.peer_cert_der = Optional(cloned^)
+            self.peer_cert_der = Optional(_clone_bytes(Span(der)))
         else:
             self.peer_cert_der = None
         self.peer_cert_chain_der = List[List[UInt8]](
             capacity=len(copy.peer_cert_chain_der)
         )
         for ci in range(len(copy.peer_cert_chain_der)):
-            var c = List[UInt8](capacity=len(copy.peer_cert_chain_der[ci]))
-            for bi in range(len(copy.peer_cert_chain_der[ci])):
-                c.append(copy.peer_cert_chain_der[ci][bi])
-            self.peer_cert_chain_der.append(c^)
+            self.peer_cert_chain_der.append(
+                _clone_bytes(Span(copy.peer_cert_chain_der[ci]))
+            )
         self.peer_subject = copy.peer_subject
         self.peer_issuer = copy.peer_issuer
+        self.peer_ocsp_response = copy.peer_ocsp_response.copy()
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write(
@@ -478,7 +506,9 @@ def _x509_to_der(lib: OpenSslLib, cert: Opaque) -> Optional[List[UInt8]]:
     var der_len = Int(
         lib.i2d_x509(
             cert,
-            Pointer(to=der_ptr_opt).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=der_ptr_opt).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
         )
     )
     if der_len <= 0:
@@ -486,9 +516,11 @@ def _x509_to_der(lib: OpenSslLib, cert: Opaque) -> Optional[List[UInt8]]:
         return None
     guard case .some(dp) = der_ptr_opt else:
         return None
-    var der_list = List[UInt8](capacity=der_len)
-    for i in range(der_len):
-        der_list.append(dp[unsafe_offset=i])
+    var der_list = _clone_bytes(
+        Span[UInt8, ImmUnsafeUntrackedOrigin](
+            unsafe_ptr=dp.as_imm(), length=der_len
+        )
+    )
     lib.crypto_free(
         Optional(dp.unsafe_bitcast[NoneType]()),
         None,
@@ -533,7 +565,7 @@ def _x509_name_to_string(
             Optional(
                 Pointer(to=data_ptr_opt)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             ),
         )
     )
@@ -542,7 +574,7 @@ def _x509_name_to_string(
         res = Optional(String())
     elif data_len > 0:
         if case .some(dp) = data_ptr_opt:
-            var sp = Span[UInt8, ImmUntrackedOrigin](
+            var sp = Span[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_ptr=dp.as_imm(), length=data_len
             )
             res = Optional(String(StringSpan(unsafe_from_utf8=sp)))
@@ -563,7 +595,7 @@ struct ClientSslCtxBox(Deinitable, not Movable):
 
 def _alloc_client_ctx_box(
     var built: ClientSslCtxOwner,
-) -> MutPointer[ClientSslCtxBox, MutUntrackedOrigin]:
+) -> MutPointer[ClientSslCtxBox, MutUnsafeUntrackedOrigin]:
     var layout = Layout[ClientSslCtxBox].single()
     var mem = alloc(layout)
     var ptr = mem^.into_thin().unsafe_leak()
@@ -587,7 +619,7 @@ def _alloc_client_ctx_box(
 
 @inline(.always)
 def _release_client_ctx_box(
-    box: MutPointer[ClientSslCtxBox, MutUntrackedOrigin],
+    box: MutPointer[ClientSslCtxBox, MutUnsafeUntrackedOrigin],
 ):
     if box[].refs.fetch_sub[ordering=.acquire_release](UInt64(1)) == UInt64(1):
         box.unsafe_deinit_pointee()
@@ -602,7 +634,7 @@ struct ClientSslCtxGuard(Copyable, Deinitable, Movable, Send):
     """Atomic-refcounted keep-alive for `ClientSslCtxOwner` across `TlsConnector` and `TlsSession`.
     """
 
-    var _box: MutPointer[ClientSslCtxBox, MutUntrackedOrigin]
+    var _box: MutPointer[ClientSslCtxBox, MutUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __init__(out self, var owner: ClientSslCtxOwner):
@@ -633,7 +665,7 @@ struct ClientSslCtxGuard(Copyable, Deinitable, Movable, Send):
 
 def _alloc_client_ex(
     var ex: ClientSslExData,
-) -> MutPointer[ClientSslExData, MutUntrackedOrigin]:
+) -> MutPointer[ClientSslExData, MutUnsafeUntrackedOrigin]:
     var layout = Layout[ClientSslExData].single()
     var mem = alloc(layout)
     var ptr = mem^.into_thin().unsafe_leak()
@@ -641,7 +673,7 @@ def _alloc_client_ex(
     return ptr
 
 
-def _free_client_ex(ptr: MutPointer[ClientSslExData, MutUntrackedOrigin]):
+def _free_client_ex(ptr: MutPointer[ClientSslExData, MutUnsafeUntrackedOrigin]):
     ptr.unsafe_deinit_pointee()
     dealloc(
         ThinAllocation[ClientSslExData](
@@ -663,7 +695,13 @@ struct TlsSession(Deinitable, Movable):
     var _backend: OpenSsl3Backend
     var _server_guard: Optional[AcceptorSnapshotGuard]
     var _client_guard: Optional[ClientSslCtxGuard]
-    var _client_ex: Optional[MutPointer[ClientSslExData, MutUntrackedOrigin]]
+    var _session_cache: Optional[SessionCache]
+    var _client_ex: Optional[
+        MutPointer[ClientSslExData, MutUnsafeUntrackedOrigin]
+    ]
+    var _stats: Optional[TlsStatsCollector]
+    var _stats_handshake_recorded: Bool
+    var _stats_session_active: Bool
     var bio_buf_size: Int
     var ignore_unexpected_eof: Bool
     var wait_for_peer_close_notify: Bool
@@ -691,8 +729,10 @@ struct TlsSession(Deinitable, Movable):
         var server_guard: Optional[AcceptorSnapshotGuard] = None,
         var client_guard: Optional[ClientSslCtxGuard] = None,
         client_ex: Optional[
-            MutPointer[ClientSslExData, MutUntrackedOrigin]
+            MutPointer[ClientSslExData, MutUnsafeUntrackedOrigin]
         ] = None,
+        var session_cache: Optional[SessionCache] = None,
+        var stats: Optional[TlsStatsCollector] = None,
     ):
         self._backend = backend^
         self.ssl = ssl
@@ -711,7 +751,11 @@ struct TlsSession(Deinitable, Movable):
         self._last_dir_is_write = False
         self._server_guard = server_guard^
         self._client_guard = client_guard^
+        self._session_cache = session_cache^
         self._client_ex = client_ex
+        self._stats = stats^
+        self._stats_handshake_recorded = False
+        self._stats_session_active = False
         self._freed = False
 
     def __init__(out self, *, deinit move: Self):
@@ -732,7 +776,11 @@ struct TlsSession(Deinitable, Movable):
         self._last_dir_is_write = move._last_dir_is_write
         self._server_guard = move._server_guard^
         self._client_guard = move._client_guard^
+        self._session_cache = move._session_cache^
         self._client_ex = move._client_ex
+        self._stats = move._stats^
+        self._stats_handshake_recorded = move._stats_handshake_recorded
+        self._stats_session_active = move._stats_session_active
         self._freed = move._freed
 
     def __deinit__(deinit self):
@@ -741,6 +789,10 @@ struct TlsSession(Deinitable, Movable):
     def _free_resources(mut self):
         if not self._freed:
             self._freed = True
+            if self._stats_session_active:
+                self._stats_session_active = False
+                if case .some(ref st) = self._stats:
+                    st.record_session_closed()
             ref lib = self._backend.lib()
             if case .some(cex) = self._client_ex:
                 _ = lib.ssl_set_ex_data(self.ssl, lib.ssl_ex_index(), None)
@@ -751,8 +803,19 @@ struct TlsSession(Deinitable, Movable):
                 lib.ssl_free(self.ssl)
             _ = lib.bio_free(self.net_bio)
             _ = lib.drain_errors()
+            self._session_cache = None
             self._server_guard = None
             self._client_guard = None
+            self._stats = None
+
+    @inline(.always)
+    def record_handshake_failure_if_unrecorded(mut self):
+        """Records a handshake failure once on attached `TlsStatsCollector` (no-op when disabled).
+        """
+        if not self._stats_handshake_recorded:
+            self._stats_handshake_recorded = True
+            if case .some(ref st) = self._stats:
+                st.record_handshake_failure()
 
     def free_now(mut self):
         """Deterministically releases `SSL*`, `BIO*`, and `SSL_CTX` snapshot refs immediately.
@@ -782,6 +845,7 @@ struct TlsSession(Deinitable, Movable):
         wait_for_peer_close_notify: Bool = False,
         alpn_required: Bool = False,
         verify_time_secs: Optional[Int64] = None,
+        var stats: Optional[TlsStatsCollector] = None,
     ) raises TlsError -> Self:
         """Creates a Sans-I/O server `TlsSession` from an externally owned `SSL_CTX*`.
         """
@@ -812,6 +876,7 @@ struct TlsSession(Deinitable, Movable):
             ignore_unexpected_eof=ignore_unexpected_eof,
             wait_for_peer_close_notify=wait_for_peer_close_notify,
             alpn_required=alpn_required,
+            stats=stats^,
         )
 
     @staticmethod
@@ -824,6 +889,7 @@ struct TlsSession(Deinitable, Movable):
         wait_for_peer_close_notify: Bool = False,
         alpn_required: Optional[Bool] = None,
         verify_time_secs: Optional[Int64] = None,
+        var stats: Optional[TlsStatsCollector] = None,
     ) raises TlsError -> Self:
         """Creates a server `TlsSession` pinning an atomic `AcceptorSnapshotGuard`.
         """
@@ -859,6 +925,7 @@ struct TlsSession(Deinitable, Movable):
             wait_for_peer_close_notify=wait_for_peer_close_notify,
             alpn_required=eff_alpn_required,
             server_guard=Optional(snap_guard^),
+            stats=stats^,
         )
 
     @staticmethod
@@ -875,6 +942,7 @@ struct TlsSession(Deinitable, Movable):
         wait_for_peer_close_notify: Bool = False,
         alpn_required: Bool = False,
         verify_time_secs: Optional[Int64] = None,
+        var stats: Optional[TlsStatsCollector] = None,
     ) raises TlsError -> Self:
         """Creates a Sans-I/O client `TlsSession` from an externally owned `SSL_CTX*`.
         """
@@ -904,6 +972,7 @@ struct TlsSession(Deinitable, Movable):
                 ignore_unexpected_eof=ignore_unexpected_eof,
                 wait_for_peer_close_notify=wait_for_peer_close_notify,
                 alpn_required=alpn_required,
+                stats=stats^,
             )
         except err:
             lib.ssl_free(ssl)
@@ -925,6 +994,8 @@ struct TlsSession(Deinitable, Movable):
         verify_time_secs: Optional[Int64] = None,
         var cache_key: String = String(),
         now_ns: UInt64 = 0,
+        var session_cache: Optional[SessionCache] = None,
+        var stats: Optional[TlsStatsCollector] = None,
     ) raises TlsError -> Self:
         """Creates a client `TlsSession` pinning `ClientSslCtxGuard` and optional session cache metadata.
         """
@@ -936,16 +1007,21 @@ struct TlsSession(Deinitable, Movable):
             raise TlsError.OPENSSL_ERROR
 
         var cex_ptr: Optional[
-            MutPointer[ClientSslExData, MutUntrackedOrigin]
+            MutPointer[ClientSslExData, MutUnsafeUntrackedOrigin]
         ] = None
+        var active_cache: Optional[SessionCache] = session_cache^
+        if not active_cache:
+            active_cache = ctx_guard.owner()._session_cache.copy()
         try:
             configure_peer_verification(
                 lib, ssl, server_name, verify_mode, sni_override, disable_sni
             )
             if cache_key.byte_length() > 0:
-                if case .some(ref sc) = ctx_guard.owner()._session_cache:
+                if case .some(ref sc) = active_cache:
                     var ptr = _alloc_client_ex(
-                        ClientSslExData(cache_key, now_ns)
+                        ClientSslExData(
+                            cache_key, now_ns, Optional(sc.state_ptr())
+                        )
                     )
                     cex_ptr = Optional(ptr)
                     if (
@@ -981,6 +1057,8 @@ struct TlsSession(Deinitable, Movable):
                 alpn_required=alpn_required,
                 client_guard=Optional(ctx_guard^),
                 client_ex=cex_ptr,
+                session_cache=active_cache^,
+                stats=stats^,
             )
         except err:
             if case .some(ptr) = cex_ptr:
@@ -1129,22 +1207,33 @@ struct TlsSession(Deinitable, Movable):
                 lib.ssl_get0_alpn_selected(
                     self.ssl,
                     Pointer(to=alpn_ptr).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ](),
                     Pointer(to=alpn_len).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ](),
                 )
                 if alpn_len == 0:
                     self.last_read_err.set(TlsError.ALPN_MISMATCH)
                     self._last_dir_is_write = False
+                    self.record_handshake_failure_if_unrecorded()
                     return TlsIoStep.ERROR(TlsError.ALPN_MISMATCH)
             self.handshake_done = True
             self.last_read_err.clear()
             self.last_write_err.clear()
+            if not self._stats_handshake_recorded:
+                self._stats_handshake_recorded = True
+                if case .some(ref st) = self._stats:
+                    st.record_handshake(lib.ssl_session_reused(self.ssl) == 1)
+                    self._stats_session_active = True
             return TlsIoStep.DONE
 
-        return self._classify_ssl_error(rc, is_write=False, is_handshake=True)
+        var step = self._classify_ssl_error(
+            rc, is_write=False, is_handshake=True
+        )
+        if step.is_error():
+            self.record_handshake_failure_if_unrecorded()
+        return step
 
     def read_plaintext(mut self, dst: Span[mut=True, UInt8, _]) -> TlsIoStep:
         """Decrypts available TLS records from `rbio` into `dst` (zero alloc).
@@ -1168,11 +1257,13 @@ struct TlsSession(Deinitable, Movable):
         var ptr = (
             dst.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var rc = lib.ssl_read(self.ssl, ptr, c_int(chunk))
         if rc > 0:
             self.last_read_err.clear()
+            if case .some(ref st) = self._stats:
+                st.record_decrypted(Int(rc))
             return TlsIoStep.BYTES(Int(rc))
         return self._classify_ssl_error(rc, is_write=False)
 
@@ -1196,11 +1287,13 @@ struct TlsSession(Deinitable, Movable):
             src.unsafe_ptr()
             .as_imm()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var rc = lib.ssl_write(self.ssl, ptr, c_int(chunk))
         if rc > 0:
             self.last_write_err.clear()
+            if case .some(ref st) = self._stats:
+                st.record_encrypted(Int(rc))
             return TlsIoStep.BYTES(Int(rc))
         return self._classify_ssl_error(rc, is_write=True)
 
@@ -1263,17 +1356,19 @@ struct TlsSession(Deinitable, Movable):
     # ===-------------------------------------------------------------------===#
 
     @inline(.always)
-    def net_read_view(self) -> Span[UInt8, ImmUntrackedOrigin]:
+    def net_read_view(self) -> Span[UInt8, ImmUnsafeUntrackedOrigin]:
         if self._freed:
-            return Span[UInt8, ImmUntrackedOrigin]()
+            return Span[UInt8, ImmUnsafeUntrackedOrigin]()
         var ptr_opt: Optional[BytePtr] = None
-        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var n = Int(self._backend.lib().bio_nread0(self.net_bio, pp))
         if n <= 0:
-            return Span[UInt8, ImmUntrackedOrigin]()
+            return Span[UInt8, ImmUnsafeUntrackedOrigin]()
         guard case .some(ptr) = ptr_opt else:
-            return Span[UInt8, ImmUntrackedOrigin]()
-        return Span[UInt8, ImmUntrackedOrigin](
+            return Span[UInt8, ImmUnsafeUntrackedOrigin]()
+        return Span[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_ptr=ptr.as_imm(), length=n
         )
 
@@ -1287,7 +1382,7 @@ struct TlsSession(Deinitable, Movable):
             var step = rem if rem <= OPENSSL_C_INT_MAX else OPENSSL_C_INT_MAX
             var ptr_opt: Optional[BytePtr] = None
             var pp = Pointer(to=ptr_opt).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var taken = Int(lib.bio_nread(self.net_bio, pp, c_int(step)))
             if taken <= 0:
@@ -1295,17 +1390,21 @@ struct TlsSession(Deinitable, Movable):
             rem -= taken
 
     @inline(.always)
-    def net_write_view(mut self) -> Span[mut=True, UInt8, MutUntrackedOrigin]:
+    def net_write_view(
+        mut self,
+    ) -> Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]:
         if self._freed:
-            return Span[mut=True, UInt8, MutUntrackedOrigin]()
+            return Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]()
         var ptr_opt: Optional[BytePtr] = None
-        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var n = Int(self._backend.lib().bio_nwrite0(self.net_bio, pp))
         if n <= 0:
-            return Span[mut=True, UInt8, MutUntrackedOrigin]()
+            return Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]()
         guard case .some(ptr) = ptr_opt else:
-            return Span[mut=True, UInt8, MutUntrackedOrigin]()
-        return Span[mut=True, UInt8, MutUntrackedOrigin](
+            return Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]()
+        return Span[mut=True, UInt8, MutUnsafeUntrackedOrigin](
             unsafe_ptr=ptr, length=n
         )
 
@@ -1316,7 +1415,9 @@ struct TlsSession(Deinitable, Movable):
         ref lib = self._backend.lib()
         var step = n if n <= OPENSSL_C_INT_MAX else OPENSSL_C_INT_MAX
         var ptr_opt: Optional[BytePtr] = None
-        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=ptr_opt).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         _ = lib.bio_nwrite(self.net_bio, pp, c_int(step))
 
     @inline(.always)
@@ -1368,8 +1469,8 @@ struct TlsSession(Deinitable, Movable):
         var alpn_len: c_uint = 0
         lib.ssl_get0_alpn_selected(
             self.ssl,
-            Pointer(to=alpn_ptr).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=alpn_len).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=alpn_ptr).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=alpn_len).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         if alpn_len == 0:
             return None
@@ -1409,6 +1510,44 @@ struct TlsSession(Deinitable, Movable):
         )
 
     @inline(.always)
+    def cipher_name[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[StringSpan[self_life]]:
+        """Returns the negotiated TLS cipher suite name without heap allocation.
+        """
+        if self._freed or not self.handshake_done:
+            return None
+        ref lib = self._backend.lib()
+        guard case .some(cipher) = lib.ssl_get_current_cipher(self.ssl) else:
+            return None
+        guard case .some(cname) = lib.ssl_cipher_get_name(cipher) else:
+            return None
+        var cbytes = cname.as_bytes()
+        if len(cbytes) == 0:
+            return None
+        return Optional(
+            StringSpan[self_life](
+                unsafe_from_utf8=Span[UInt8, self_life](
+                    unsafe_ptr=cbytes.unsafe_ptr().unsafe_origin_cast[
+                        self_life
+                    ](),
+                    length=len(cbytes),
+                )
+            )
+        )
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        """Returns `True` if a peer certificate was presented and verified cleanly (zero alloc).
+        """
+        if self._freed or not self.handshake_done:
+            return False
+        ref lib = self._backend.lib()
+        if not lib.ssl_get0_peer_certificate(self.ssl):
+            return False
+        return lib.ssl_get_verify_result(self.ssl) == c_long(X509_V_OK)
+
+    @inline(.always)
     def protocol_version(self) -> Optional[TlsVersion]:
         """Returns the negotiated TLS protocol version without heap allocation.
         """
@@ -1419,12 +1558,59 @@ struct TlsSession(Deinitable, Movable):
         )
 
     @inline(.always)
+    def protocol_version_name(self) -> Optional[StaticString]:
+        """Returns the negotiated TLS protocol version name (`"TLSv1.2"` / `"TLSv1.3"`) without heap allocation.
+        """
+        if case .some(ver) = self.protocol_version():
+            return Optional(ver.name())
+        return None
+
+    @inline(.always)
     def is_resumed(self) -> Bool:
         """Returns `True` if this session resumed an earlier TLS session (zero alloc).
         """
         if self._freed or not self.handshake_done:
             return False
         return self._backend.lib().ssl_session_reused(self.ssl) == 1
+
+    @inline(.always)
+    def peer_ocsp_response_bytes[
+        self_life: ImmOrigin
+    ](ref[self_life] self) -> Optional[Span[UInt8, self_life]]:
+        """Returns a zero-alloc view of the server's stapled OCSP response DER bytes, if received.
+        """
+        if self._freed or not self.handshake_done:
+            return None
+        ref lib = self._backend.lib()
+        var resp_ptr_opt: Optional[ImmBytePtr] = None
+        var resp_len = Int(
+            lib.ssl_ctrl(
+                self.ssl,
+                SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP,
+                c_long(0),
+                Optional(
+                    Pointer(to=resp_ptr_opt)
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+                ),
+            )
+        )
+        if resp_len <= 0:
+            return None
+        guard case .some(rp) = resp_ptr_opt else:
+            return None
+        return Optional(
+            Span[UInt8, self_life](
+                unsafe_ptr=rp.unsafe_origin_cast[self_life](),
+                length=resp_len,
+            )
+        )
+
+    def peer_ocsp_response(self) -> Optional[OcspResponse]:
+        """Returns a copy of the peer's stapled OCSP response, if present."""
+        guard case .some(sp) = self.peer_ocsp_response_bytes() else:
+            return None
+        return Optional(OcspResponse(_clone_bytes(sp)))
 
     # ===-------------------------------------------------------------------===#
     # Inspection & Cold-Path Diagnostics
@@ -1501,8 +1687,8 @@ struct TlsSession(Deinitable, Movable):
         var alpn_len: c_uint = 0
         lib.ssl_get0_alpn_selected(
             self.ssl,
-            Pointer(to=alpn_ptr).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=alpn_len).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=alpn_ptr).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=alpn_len).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         if alpn_len > 0:
             alpn_opt = Optional(
@@ -1539,10 +1725,7 @@ struct TlsSession(Deinitable, Movable):
             )
             peer_der = _x509_to_der(lib, peer_x509)
             if case .some(ref leaf_der) = peer_der:
-                var leaf_copy = List[UInt8](capacity=len(leaf_der))
-                for i in range(len(leaf_der)):
-                    leaf_copy.append(leaf_der[i])
-                peer_chain_der.append(leaf_copy^)
+                peer_chain_der.append(_clone_bytes(Span(leaf_der)))
 
             if case .some(chain_sk) = lib.ssl_get_peer_cert_chain(self.ssl):
                 var n_chain = Int(lib.openssl_sk_num(chain_sk))
@@ -1570,6 +1753,8 @@ struct TlsSession(Deinitable, Movable):
             lib.x509_free(peer_x509)
             _ = lib.drain_errors()
 
+        var peer_ocsp = self.peer_ocsp_response()
+
         return TlsConnectionInfo(
             version,
             cipher_name^,
@@ -1581,4 +1766,5 @@ struct TlsSession(Deinitable, Movable):
             peer_subj^,
             peer_iss^,
             peer_chain_der^,
+            peer_ocsp^,
         )

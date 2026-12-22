@@ -43,7 +43,7 @@ struct TlsIncoming(Movable):
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
         err_ctx: Optional[
-            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+            MutPointer[TlsErrorContext, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises TlsError -> TlsStream[TcpStream]:
         """Completes the TLS handshake; closes `tcp` on any error, timeout, or cancellation.
@@ -69,7 +69,7 @@ struct TlsIncoming(Movable):
             io,
             timeout,
             stop_token,
-            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+            Optional(err_ctx.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()),
         )
 
     def handshake_closing[
@@ -82,7 +82,7 @@ struct TlsIncoming(Movable):
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
         err_ctx: Optional[
-            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+            MutPointer[TlsErrorContext, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises TlsError -> ClosingTlsStream[
         io_origin=io_origin, S=TcpStream, I=I
@@ -112,7 +112,7 @@ struct TlsIncoming(Movable):
             io,
             timeout,
             stop_token,
-            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+            Optional(err_ctx.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()),
         )
         return tls^.closing(io)
 
@@ -131,7 +131,6 @@ struct TlsListener(AsyncClose, Movable):
     var tcp_listener: TcpListener
     var acceptor: TlsAcceptor
     var handshake_timeout: Optional[Duration]
-    var _closed: Bool
 
     def __init__(
         out self,
@@ -142,13 +141,11 @@ struct TlsListener(AsyncClose, Movable):
         self.tcp_listener = tcp_listener^
         self.acceptor = acceptor^
         self.handshake_timeout = handshake_timeout
-        self._closed = False
 
     def __init__(out self, *, deinit move: Self):
         self.tcp_listener = move.tcp_listener^
         self.acceptor = move.acceptor^
         self.handshake_timeout = move.handshake_timeout
-        self._closed = move._closed
 
     @staticmethod
     def bind[
@@ -179,8 +176,6 @@ struct TlsListener(AsyncClose, Movable):
     ) raises IoError -> Tuple[TlsIncoming, SockAddr]:
         """Accepts a TCP socket + peer address without running the TLS handshake on the accept loop.
         """
-        if self._closed:
-            raise IoError.BADF
         if stop_token.stop_requested():
             raise IoError.STOPPED
         var tcp = self.tcp_listener.accept_stoppable(
@@ -207,7 +202,7 @@ struct TlsListener(AsyncClose, Movable):
         mut io: I,
         stop_token: StopToken = StopToken(),
         err_ctx: Optional[
-            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+            MutPointer[TlsErrorContext, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises TlsError -> TlsStream[TcpStream]:
         """Accepts a TCP socket and completes the TLS handshake (closes FD on failure).
@@ -241,12 +236,11 @@ struct TlsListener(AsyncClose, Movable):
         return self.accept(
             io,
             stop_token,
-            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+            Optional(err_ctx.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()),
         )
 
     def close[I: Io](deinit self, mut io: I) raises IoError:
-        if not self._closed:
-            self.tcp_listener^.close(io)
+        self.tcp_listener^.close(io)
 
     @inline(.always)
     def closing[
@@ -295,7 +289,7 @@ struct TlsListenerHandle[origin: MutOrigin](TrivialRegisterPassable):
         mut io: I,
         stop_token: StopToken = StopToken(),
         err_ctx: Optional[
-            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+            MutPointer[TlsErrorContext, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises TlsError -> TlsStream[TcpStream]:
         return self._ptr[].accept(io, stop_token, err_ctx)
@@ -313,7 +307,7 @@ struct TlsListenerHandle[origin: MutOrigin](TrivialRegisterPassable):
         return self._ptr[].accept(
             io,
             stop_token,
-            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+            Optional(err_ctx.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()),
         )
 
 

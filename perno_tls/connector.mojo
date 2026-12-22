@@ -26,6 +26,7 @@ from perno_tls.session_cache import (
     format_alpn_csv,
     make_session_cache_key,
 )
+from perno_tls.stats import TlsRuntimeStats, TlsStatsCollector
 from perno_tls.stream import TlsStream, _abort_underlying_stream
 
 
@@ -36,6 +37,7 @@ struct _ConnectorBox(Deinitable, not Movable):
     var session_cache: Optional[SessionCache]
     var ctx_guard: ClientSslCtxGuard
     var alpn_csv: String
+    var stats: Optional[TlsStatsCollector]
 
     def __init__(
         out self,
@@ -44,6 +46,7 @@ struct _ConnectorBox(Deinitable, not Movable):
         var session_cache: Optional[SessionCache],
         var ctx_guard: ClientSslCtxGuard,
         var alpn_csv: String,
+        var stats: Optional[TlsStatsCollector],
     ):
         self.refs = Atomic[UInt64](UInt64(1))
         self.backend = backend^
@@ -51,18 +54,17 @@ struct _ConnectorBox(Deinitable, not Movable):
         self.session_cache = session_cache^
         self.ctx_guard = ctx_guard^
         self.alpn_csv = alpn_csv^
+        self.stats = stats^
 
 
-def _alloc_connector_box(
+def _alloc_connector_box_with_guard(
     var backend: OpenSsl3Backend,
     var config: TlsClientConfig,
     var session_cache: Optional[SessionCache],
-) raises TlsError -> MutPointer[_ConnectorBox, MutUntrackedOrigin]:
-    config.validate()
-    var owner = ClientSslCtxOwner.build(backend, config, session_cache.copy())
-    var ctx_guard = ClientSslCtxGuard(owner^)
-    var alpn_csv = format_alpn_csv(config.tls_config.alpn_protocols)
-
+    var ctx_guard: ClientSslCtxGuard,
+    var alpn_csv: String,
+    var stats: Optional[TlsStatsCollector],
+) -> MutPointer[_ConnectorBox, MutUnsafeUntrackedOrigin]:
     var layout = Layout[_ConnectorBox].single()
     var mem = alloc(layout)
     var ptr = mem^.into_thin().unsafe_leak()
@@ -76,11 +78,32 @@ def _alloc_connector_box(
     Pointer(to=ptr[].session_cache).unsafe_write(session_cache^)
     Pointer(to=ptr[].ctx_guard).unsafe_write(ctx_guard^)
     Pointer(to=ptr[].alpn_csv).unsafe_write(alpn_csv^)
+    Pointer(to=ptr[].stats).unsafe_write(stats^)
     return ptr
 
 
+def _alloc_connector_box(
+    var backend: OpenSsl3Backend,
+    var config: TlsClientConfig,
+    var session_cache: Optional[SessionCache],
+    var stats: Optional[TlsStatsCollector] = None,
+) raises TlsError -> MutPointer[_ConnectorBox, MutUnsafeUntrackedOrigin]:
+    config.validate()
+    var owner = ClientSslCtxOwner.build(backend, config, session_cache.copy())
+    var ctx_guard = ClientSslCtxGuard(owner^)
+    var alpn_csv = format_alpn_csv(config.tls_config.alpn_protocols)
+    var eff_stats = stats^
+    if not eff_stats and config.tls_config.enable_stats:
+        eff_stats = Optional(TlsStatsCollector())
+    return _alloc_connector_box_with_guard(
+        backend^, config^, session_cache^, ctx_guard^, alpn_csv^, eff_stats^
+    )
+
+
 @inline(.always)
-def _release_connector_box(box: MutPointer[_ConnectorBox, MutUntrackedOrigin]):
+def _release_connector_box(
+    box: MutPointer[_ConnectorBox, MutUnsafeUntrackedOrigin],
+):
     if box[].refs.fetch_sub[ordering=.acquire_release](UInt64(1)) == UInt64(1):
         box.unsafe_deinit_pointee()
         dealloc(
@@ -97,7 +120,7 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
     (`with_shard_local_cache()`) session resumption.
     """
 
-    var _box: MutPointer[_ConnectorBox, MutUntrackedOrigin]
+    var _box: MutPointer[_ConnectorBox, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
@@ -130,6 +153,13 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
     ) raises TlsError:
         self._box = _alloc_connector_box(backend^, config^, session_cache^)
 
+    def __init__(
+        out self,
+        *,
+        box: MutPointer[_ConnectorBox, MutUnsafeUntrackedOrigin],
+    ):
+        self._box = box
+
     @inline(.always)
     def __init__(out self, *, copy: Self):
         _ = copy._box[].refs.fetch_add[ordering=.relaxed](UInt64(1))
@@ -145,19 +175,43 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
 
     def with_shard_local_cache(self) raises TlsError -> Self:
         """Clones this connector with an isolated lock-free `SessionCacheMode.SHARD_LOCAL` cache.
+
+        Reuses the already-built and prewarmed `ClientSslCtxGuard` (`SSL_CTX` +
+        parsed CA `X509_STORE`) instead of re-parsing the system CA bundle per
+        shard; per-session `ClientSslExData` routes `new_session_cb` into each
+        shard's isolated `SessionCache`.
         """
         ref box = self._box.as_imm()[]
         var cfg = box.config.copy()
         cfg.session_cache.mode = SessionCacheMode.SHARD_LOCAL
         var sc: Optional[SessionCache] = None
+        var can_reuse_ctx = False
         if case .some(ref existing) = box.session_cache:
             sc = Optional(existing.clone_isolated())
+            can_reuse_ctx = True
         elif (
             cfg.session_cache.max_entries > 0
             and cfg.session_cache.ttl.as_ns() > 0
         ):
             sc = Optional(SessionCache(self.backend(), cfg.session_cache))
-        return Self(self.backend(), cfg^, sc^)
+        else:
+            can_reuse_ctx = True
+
+        if can_reuse_ctx:
+            var new_box = _alloc_connector_box_with_guard(
+                self.backend(),
+                cfg^,
+                sc^,
+                box.ctx_guard.copy(),
+                box.alpn_csv,
+                box.stats.copy(),
+            )
+            return Self(box=new_box)
+
+        var rebuilt = _alloc_connector_box(
+            self.backend(), cfg^, sc^, box.stats.copy()
+        )
+        return Self(box=rebuilt)
 
     @inline(.always)
     def cache_len(self) -> Int:
@@ -169,6 +223,27 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
     def clear_cache(self):
         if case .some(ref sc) = self._box.as_imm()[].session_cache:
             sc.clear()
+
+    @inline(.always)
+    def stats(self) -> TlsRuntimeStats:
+        """Returns an atomic snapshot of opt-in `TlsRuntimeStats` (zeroed when `enable_stats=False`).
+        """
+        if case .some(ref st) = self._box.as_imm()[].stats:
+            return st.snapshot()
+        return TlsRuntimeStats()
+
+    @inline(.always)
+    def reset_stats(self):
+        """Resets opt-in `TlsRuntimeStats` counters (no-op when `enable_stats=False`).
+        """
+        if case .some(ref st) = self._box.as_imm()[].stats:
+            st.reset()
+
+    @inline(.always)
+    def stats_collector(self) -> Optional[TlsStatsCollector]:
+        """Returns a refcounted handle to the opt-in `TlsStatsCollector`, if enabled.
+        """
+        return self._box.as_imm()[].stats.copy()
 
     def connect[
         S: AsyncRead & AsyncWrite & Movable,
@@ -182,7 +257,7 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
         err_ctx: Optional[
-            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+            MutPointer[TlsErrorContext, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises TlsError -> TlsStream[S]:
         """Performs the client-side TLS handshake over `stream`.
@@ -222,8 +297,12 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
                 verify_time_secs=Optional(wall_secs),
                 cache_key=cache_key^,
                 now_ns=now_ns,
+                session_cache=box.session_cache.copy(),
+                stats=box.stats.copy(),
             )
         except err:
+            if case .some(ref st) = box.stats:
+                st.record_handshake_failure()
             if case .some(ctx_ptr) = err_ctx:
                 ctx_ptr[] = self.backend().error_context(err, "tls_connect")
             _abort_underlying_stream(stream^, io)
@@ -234,6 +313,7 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
             tls.handshake_with(io, timeout, stop_token)
             return tls^
         except err:
+            tls.session.record_handshake_failure_if_unrecorded()
             if case .some(ctx_ptr) = err_ctx:
                 var captured = tls.last_error_context("tls_handshake")
                 if captured.err == TlsError.OK:
@@ -267,7 +347,7 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
             port,
             timeout,
             stop_token,
-            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+            Optional(err_ctx.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()),
         )
 
     def connect_addr[
@@ -280,7 +360,7 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
         err_ctx: Optional[
-            MutPointer[TlsErrorContext, MutUntrackedOrigin]
+            MutPointer[TlsErrorContext, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises TlsError -> TlsStream[TcpStream]:
         """Connects a `TcpStream` to `addr` and completes the client TLS handshake.
@@ -291,6 +371,8 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
         """
         if stop_token.stop_requested():
             var stop_err = TlsError.from_io_error(IoError.STOPPED)
+            if case .some(ref st) = self._box.as_imm()[].stats:
+                st.record_handshake_failure()
             if case .some(ctx_ptr) = err_ctx:
                 ctx_ptr[] = self.backend().error_context(
                     stop_err, "tls_connect_addr"
@@ -308,6 +390,8 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
             tcp = TcpStream.connect_with(io, addr, timeout, stop_token)
         except err:
             var mapped = TlsError.from_io_error(err)
+            if case .some(ref st) = self._box.as_imm()[].stats:
+                st.record_handshake_failure()
             if case .some(ctx_ptr) = err_ctx:
                 ctx_ptr[] = self.backend().error_context(
                     mapped, "tls_connect_addr"
@@ -322,6 +406,8 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
                 except:
                     pass
                 var to_err = TlsError.from_io_error(IoError.TIMED_OUT)
+                if case .some(ref st) = self._box.as_imm()[].stats:
+                    st.record_handshake_failure()
                 if case .some(ctx_ptr) = err_ctx:
                     ctx_ptr[] = self.backend().error_context(
                         to_err, "tls_connect_addr"
@@ -352,5 +438,5 @@ struct TlsConnector(Copyable, Deinitable, Movable, Send, Sync):
             server_name,
             timeout,
             stop_token,
-            Optional(err_ctx.unsafe_origin_cast[MutUntrackedOrigin]()),
+            Optional(err_ctx.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()),
         )

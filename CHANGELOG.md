@@ -13,8 +13,45 @@ Perno-TLS follows semantic versioning across lockstep `0.x` ecosystem releases
     channel and exact-pinned `mojo ==1.3.0` / `mojo-compiler ==1.3.0` across
     `pixi.toml`, `pixi.lock`, `conda.recipe/recipe.yaml`, GitHub Actions CI,
     `perno_tls._compat`, and documentation.
-  - Updated pinned upstream `perno` (`0.2.0`) to
-    `d839428eb5e2684244b9b1ed4fa287af25576ca0`.
+  - Updated pinned upstream `perno` (`0.2.0` / `v1.3.0`) to
+    `14a268990e0524cd0cf817c1292e75656ea714c3`.
+- **Wave 1 P1 & P2 Hardening, Performance & Mojo `1.3.0` Idioms**:
+  - **Zero-Alloc Session Accessors & Copy/CA Optimizations**: Added zero-alloc
+    `cipher_name()`, `peer_verified()` (via `SSL_get0_peer_certificate`), and
+    `protocol_version_name()` across `TlsSession`, `TlsStream`, `MaybeTlsStream`,
+    split halves, and handles (`alloc_spy == 0`); replaced scalar copy loops with
+    `unsafe_memcpy` in `_ocsp_status_cb`, `_build_single_server_ctx`,
+    `OcspResponse.from_der_bytes`, `TicketKey`, `handle_ticket_key_evp_cb`,
+    `_x509_to_der`, and `TlsConnectionInfo`; replaced throwaway `SSL_CTX` in
+    `_validate_cert_key_match` with `X509_check_private_key`; shared prewarmed
+    `ClientSslCtxGuard` (`SSL_CTX` + parsed CA store) across
+    `TlsConnector.with_shard_local_cache()` with per-`SSL` `ClientSslExData`
+    cache routing.
+  - **Safety & Reliability Hardening**: Enforced server-side
+    `TlsConfig.alpn_required=True` when clients omit ALPN; propagated deadlines
+    and `StopToken` across non-TCP transports (`UnixStream`, `AsyncPipe`,
+    `AsyncReadWith`/`AsyncWriteWith`); added cold-path `err_ctx` capture on
+    `accept`/`connect`/`connect_addr`/`handshake`; hoisted 16 KiB coalescing
+    buffers off fast-path fiber frames; poisoned streams on `SSL_write` errors
+    after `WANT_WRITE` flushes; raised `probe_idle_healthy` budget to 64 steps;
+    hardened `SSL_CERT_DIR` fallback to require `<8-hex>.<digits>` hashed certs.
+  - **Observability, Client OCSP Stapling & Wait-Free Reload Handle**: Wired
+    opt-in `TlsConfig(enable_stats=True)` (`TlsStatsCollector` ->
+    `TlsRuntimeStats`) across `TlsAcceptor`, `TlsConnector`, and `TlsSession`;
+    added `TlsReloadHandle` (Tier 1, `44 / 45` symbols) with wait-free atomic
+    `reload_count()`, `ticket_rotation_count()`, `total_reloads()`, and
+    `ticket_ring_total_keys()`; added client-side OCSP staple request
+    (`TlsClientConfig(request_ocsp_staple=True)`) and inspection
+    (`peer_ocsp_response_bytes()`, `peer_ocsp_response()`,
+    `TlsConnectionInfo.peer_ocsp_response`).
+  - **Deduplication, FFI Pruning & Mojo `1.3.0` Cleanup**: Factored shared
+    iovec/coalescing and plain fallback helpers across `stream.mojo` and
+    `maybe_tls.mojo`; pruned 25 unused OpenSSL FFI symbol declarations and dead
+    `TlsListener._closed`; migrated `*UntrackedOrigin` to `*UnsafeUntrackedOrigin`,
+    removed redundant `enum.__eq__`, replaced `.value()`/`.unsafe_value()` with
+    pattern matching, replaced typed `unsafe_bitcast` with `rebind`, and enabled
+    compile-time ABI `comptime assert`s in `OpenSslLib.__init__` and
+    `OsslParam.__init__`.
 - **Mojo `1.3.0` Language & Compiler Compatibility**:
   - Migrated `TlsVersion`, `TlsProtocolPreset`, `ClientAuthMode`,
     `TlsVerifyMode`, and `SessionCacheMode` in `perno_tls/config.mojo` to
@@ -33,7 +70,7 @@ Perno-TLS follows semantic versioning across lockstep `0.x` ecosystem releases
 
 ### Migration Notes (`0.2.0 -> Unreleased`)
 
-- No breaking API changes: Tier-1 `perno_tls` (`43 / 45` symbols) and Tier-2
+- No breaking API changes: Tier-1 `perno_tls` (`44 / 45` symbols) and Tier-2
   `perno_tls.spi` signatures remain source-compatible.
 - Precompiled `.mojoc` artifacts now require exact-pinned
   `mojo-compiler ==1.3.0` (`421b1046`) on `https://conda.modular.com/max/`.

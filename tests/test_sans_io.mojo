@@ -4,6 +4,7 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from perno_tls import (
     CertKeyPair,
     ClientAuthMode,
+    OcspResponse,
     RootCertStore,
     TlsClientConfig,
     TlsConfig,
@@ -18,6 +19,7 @@ from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.experimental import (
     OpenSslVersionInfo,
     TlsRuntimeStats,
+    TlsStatsCollector,
     probe_openssl_version_info,
 )
 from perno_tls.spi import (
@@ -41,6 +43,7 @@ from tests.support.test_certs import (
     SERVER_KEY_PEM,
     VALID_NOT_BEFORE_SECS,
     ca_cert_der,
+    sample_ocsp_der,
     server_chain_pem,
 )
 
@@ -469,6 +472,141 @@ def test_experimental_and_clock_hook() raises:
     assert_equal(fixed.now_unix_secs(), Int64(1_700_000_000))
     var wall = TlsClockHook.wall_clock()
     assert_true(wall.now_unix_secs() > 1_577_836_800)
+
+
+def test_zero_alloc_accessors_peer_ocsp_and_wired_stats() raises:
+    """P2-1a + P2-16a: zero-alloc session accessors, client peer OCSP stapling, and wired `TlsStatsCollector`.
+    """
+    var be = OpenSsl3Backend()
+    var t_now = VALID_NOT_BEFORE_SECS + 10_000
+    var expected_ocsp = sample_ocsp_der()
+
+    var srv_tls = TlsConfig(
+        preset=TlsProtocolPreset.TLS_1_3_ONLY,
+        alpn_protocols=["h2"],
+    )
+    var srv_pair = CertKeyPair.from_pem_bytes(
+        server_chain_pem().as_bytes(),
+        SERVER_KEY_PEM.as_bytes(),
+        Optional(be.copy()),
+    )
+    var srv_cfg = TlsServerConfig(
+        srv_pair^,
+        ocsp_response=Optional(
+            OcspResponse.from_der_bytes(Span(expected_ocsp))
+        ),
+        tls_config=srv_tls^,
+    )
+    var ctrl = ServerSnapshotController(be.copy(), srv_cfg^)
+
+    var ca_store = RootCertStore.empty(Optional(be.copy()))
+    ca_store.add_der_bytes(ca_cert_der())
+    var cli_cfg = TlsClientConfig(
+        verify_mode=TlsVerifyMode.FULL,
+        root_store=Optional(ca_store.copy()),
+        tls_config=TlsConfig(
+            preset=TlsProtocolPreset.TLS_1_3_ONLY,
+            alpn_protocols=["h2"],
+        ),
+        request_ocsp_staple=True,
+    )
+    var cli_guard = ClientSslCtxGuard(ClientSslCtxOwner.build(be, cli_cfg))
+
+    var srv_stats = TlsStatsCollector()
+    var cli_stats = TlsStatsCollector()
+
+    var sg = ctrl.acquire()
+    var srv = TlsSession.new_server(
+        be,
+        sg^,
+        verify_time_secs=Optional(t_now),
+        stats=Optional(srv_stats.copy()),
+    )
+    var cli = TlsSession.new_client(
+        be,
+        cli_guard.copy(),
+        "localhost",
+        verify_time_secs=Optional(t_now),
+        stats=Optional(cli_stats.copy()),
+    )
+    _handshake_pair(cli, srv)
+
+    # Zero-alloc accessors on both sides
+    assert_true(Bool(cli.cipher_name()))
+    assert_true(Bool(srv.cipher_name()))
+    assert_true(cli.peer_verified())
+    assert_false(srv.peer_verified())
+    assert_true(Bool(cli.protocol_version_name()))
+    if case .some(vname) = cli.protocol_version_name():
+        assert_equal(vname, "TLSv1.3")
+    if case .some(svname) = srv.protocol_version_name():
+        assert_equal(svname, "TLSv1.3")
+
+    # Client received stapled OCSP response bytes matching server staple
+    guard case .some(ocsp_span) = cli.peer_ocsp_response_bytes() else:
+        raise Error("expected client peer_ocsp_response_bytes()")
+    assert_equal(len(ocsp_span), len(expected_ocsp))
+    for i in range(len(expected_ocsp)):
+        assert_equal(ocsp_span[i], expected_ocsp[i])
+
+    guard case .some(ocsp_owned) = cli.peer_ocsp_response() else:
+        raise Error("expected client peer_ocsp_response()")
+    assert_equal(ocsp_owned.len(), len(expected_ocsp))
+
+    var info = cli.connection_info()
+    assert_true(Bool(info.peer_ocsp_response))
+    if case .some(ref info_ocsp) = info.peer_ocsp_response:
+        assert_equal(info_ocsp.len(), len(expected_ocsp))
+    if case .some(cname) = cli.cipher_name():
+        assert_equal(String(cname), info.cipher_name)
+
+    # Exchange encrypted data and verify stats counters
+    var msg = String("hello wired stats")
+    var wstep = cli.write_plaintext(msg.as_bytes())
+    assert_true(wstep.is_bytes())
+    _ = _pump_one_way(cli, srv)
+    var rx = List[UInt8](length=64, fill=UInt8(0))
+    var rstep = srv.read_plaintext(Span(rx))
+    assert_true(rstep.is_bytes())
+    assert_equal(rstep.bytes_count(), msg.byte_length())
+
+    var cs = cli_stats.snapshot()
+    var ss = srv_stats.snapshot()
+    assert_equal(cs.handshakes_completed, UInt64(1))
+    assert_equal(cs.active_sessions, UInt64(1))
+    assert_equal(cs.bytes_encrypted, UInt64(msg.byte_length()))
+    assert_equal(ss.handshakes_completed, UInt64(1))
+    assert_equal(ss.active_sessions, UInt64(1))
+    assert_equal(ss.bytes_decrypted, UInt64(msg.byte_length()))
+
+    cli.free_now()
+    srv.free_now()
+    assert_equal(cli_stats.snapshot().active_sessions, UInt64(0))
+    assert_equal(srv_stats.snapshot().active_sessions, UInt64(0))
+
+    # Client with request_ocsp_staple=False must NOT receive an OCSP staple
+    var no_ocsp_cfg = TlsClientConfig(
+        verify_mode=TlsVerifyMode.FULL,
+        root_store=Optional(ca_store^),
+        tls_config=TlsConfig(
+            preset=TlsProtocolPreset.TLS_1_3_ONLY,
+            alpn_protocols=["h2"],
+        ),
+        request_ocsp_staple=False,
+    )
+    var no_ocsp_guard = ClientSslCtxGuard(
+        ClientSslCtxOwner.build(be, no_ocsp_cfg)
+    )
+    var sg2 = ctrl.acquire()
+    var srv2 = TlsSession.new_server(be, sg2^, verify_time_secs=Optional(t_now))
+    var cli2 = TlsSession.new_client(
+        be, no_ocsp_guard^, "localhost", verify_time_secs=Optional(t_now)
+    )
+    _handshake_pair(cli2, srv2)
+    assert_false(Bool(cli2.peer_ocsp_response_bytes()))
+    assert_false(Bool(cli2.peer_ocsp_response()))
+    cli2.free_now()
+    srv2.free_now()
 
 
 def main() raises:

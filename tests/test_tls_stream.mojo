@@ -38,6 +38,7 @@ from perno_tls import (
     ClientAuthMode,
     KeylogCallbackFn,
     MaybeTlsStream,
+    OcspResponse,
     RootCertStore,
     SessionCacheConfig,
     SessionCacheMode,
@@ -54,12 +55,14 @@ from perno_tls import (
     TlsListener,
     TlsListenerHandle,
     TlsProtocolPreset,
+    TlsReloadHandle,
     TlsServerConfig,
     TlsStream,
     TlsVerifyMode,
     TlsVersion,
 )
 from perno_tls._compat import rebind_var
+from perno_tls.backend import SslHandle
 from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls.error import (
     X509_V_ERR_CERT_HAS_EXPIRED,
@@ -82,6 +85,7 @@ from tests.support.test_certs import (
     EXPIRED_NOT_AFTER_SECS,
     SERVER_KEY_PEM,
     VALID_NOT_BEFORE_SECS,
+    sample_ocsp_der,
     server_chain_pem,
 )
 
@@ -2355,6 +2359,405 @@ def test_release_buffers_and_keylog_cb_live_and_reload() raises:
             RuntimeConfig(num_p_shards=1)
         )
     )
+
+
+struct _ShutdownAfterFirstFlushTransport(AsyncRead, AsyncWrite, Movable):
+    """Test transport wrapping `TcpStream` that calls `SSL_shutdown(ssl)`
+    after the first `write` > 0 once armed, forcing OpenSSL `SSL_write` to
+    return a real `SSL_ERROR_SSL` *after* a `WANT_WRITE` flush succeeded.
+    """
+
+    var inner: Optional[TcpStream]
+    var writes_seen: Int
+    var armed_be: Optional[OpenSsl3Backend]
+    var armed_ssl: Optional[SslHandle]
+
+    def __init__(out self, var inner: TcpStream):
+        self.inner = Optional(inner^)
+        self.writes_seen = 0
+        self.armed_be = None
+        self.armed_ssl = None
+
+    def arm(mut self, be: OpenSsl3Backend, ssl: SslHandle):
+        self.writes_seen = 0
+        self.armed_be = Optional(be.copy())
+        self.armed_ssl = Optional(ssl)
+
+    def close_inner[I: Io](mut self, mut io: I):
+        var opt = Optional[TcpStream](None)
+        swap(self.inner, opt)
+        if case .some(var sock) = opt^:
+            try:
+                sock^.close(io)
+            except:
+                pass
+
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        if case .some(ref s) = self.inner:
+            return s.read(io, buf)
+        raise IoError.BADF
+
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        var n: Int
+        if case .some(ref s) = self.inner:
+            n = s.write(io, data)
+        else:
+            raise IoError.BADF
+        if n > 0:
+            self.writes_seen += 1
+            if self.writes_seen == 1:
+                if case .some(ref be) = self.armed_be:
+                    if case .some(ssl) = self.armed_ssl:
+                        _ = be.lib().ssl_shutdown(ssl)
+                        _ = be.lib().drain_errors()
+        return n
+
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        if case .some(ref s) = self.inner:
+            s.flush(io)
+
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        if case .some(ref s) = self.inner:
+            s.shutdown_write(io)
+
+
+def test_p2_zero_alloc_accessors_stats_ocsp_and_shard_local_reuse() raises:
+    """P2-1a + P2-16a: verifies zero-alloc accessors on streams/handles/MaybeTls/split halves,
+    opt-in `TlsRuntimeStats` wiring, client OCSP stapling, and `with_shard_local_cache` ctx reuse.
+    """
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 20_000)
+        var be = OpenSsl3Backend()
+        var pair = CertKeyPair.from_pem_bytes(
+            server_chain_pem().as_bytes(),
+            SERVER_KEY_PEM.as_bytes(),
+            Optional(be.copy()),
+        )
+        var roots = RootCertStore.empty(Optional(be.copy()))
+        _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+        var staple = sample_ocsp_der()
+
+        var acceptor = TlsAcceptor(
+            TlsServerConfig(
+                pair^,
+                ocsp_response=Optional(
+                    OcspResponse.from_der_bytes(Span(staple))
+                ),
+                enable_tickets=True,
+                tls_config=TlsConfig(
+                    preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                    alpn_protocols=["h2"],
+                    enable_stats=True,
+                ),
+            ),
+            backend=Optional(be.copy()),
+        )
+        var connector = TlsConnector(
+            TlsClientConfig(
+                verify_mode=TlsVerifyMode.FULL,
+                root_store=Optional(roots.copy()),
+                session_cache=SessionCacheConfig(
+                    max_entries=16,
+                    ttl=Duration.secs(120),
+                    mode=SessionCacheMode.SHARED,
+                ),
+                tls_config=TlsConfig(
+                    preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                    alpn_protocols=["h2"],
+                    enable_stats=True,
+                ),
+                request_ocsp_staple=True,
+            ),
+            backend=Optional(be.copy()),
+        )
+        var shard_conn = connector.with_shard_local_cache()
+        # P2-1a: with_shard_local_cache reuses the prewarmed SSL_CTX* (no CA re-parse!)
+        assert_equal(
+            Int(connector._box[].ctx_guard.ssl_ctx()),
+            Int(shard_conn._box[].ctx_guard.ssl_ctx()),
+        )
+
+        var listener = TlsListener.bind(
+            io, SockAddr.loopback(0), acceptor.copy()
+        )
+        var addr = listener.local_addr()
+        with listener^.closing(io) as l:
+            var lptr = l._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUnsafeUntrackedOrigin],
+                ) raises:
+                    for _ in range(2):
+                        var s = lp[].accept(io2)
+                        with s^.closing(io2) as g:
+                            assert_true(Bool(g.cipher_name()))
+                            assert_false(g.peer_verified())
+                            if case .some(vn) = g.protocol_version_name():
+                                assert_equal(vn, "TLSv1.3")
+                            var buf = Array[UInt8, 16](fill=UInt8(0))
+                            var n = g.read(io2, Span(buf))
+                            if n > 0:
+                                g.write_all(io2, Span(buf)[0:n])
+
+                grp[].spawn(io, lptr, _srv, usable_stack_bytes=262144)
+
+                # Connection 1 via shard_conn (populates shard-local cache ONLY, not parent)
+                var c1 = shard_conn.connect_addr(io, addr, "localhost")
+                var m1 = MaybeTlsStream[TcpStream].tls(c1^)
+                with m1^.closing(io) as g1:
+                    assert_true(Bool(g1.cipher_name()))
+                    assert_true(g1.peer_verified())
+                    if case .some(vn) = g1.protocol_version_name():
+                        assert_equal(vn, "TLSv1.3")
+                    guard case .some(
+                        ocsp_b
+                    ) = g1.peer_ocsp_response_bytes() else:
+                        raise Error("expected peer OCSP staple bytes on client")
+                    assert_equal(len(ocsp_b), len(staple))
+                    guard case .some(ocsp_r) = g1.peer_ocsp_response() else:
+                        raise Error("expected peer OcspResponse on client")
+                    assert_equal(ocsp_r.len(), len(staple))
+                    g1.write_all(io, Bytes.from_static("ping1").as_span())
+                    var rx = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(g1[], io, Span(rx)[0:5])
+                    assert_equal(
+                        String(unsafe_from_utf8=Span(rx)[0:5]), "ping1"
+                    )
+
+                assert_equal(shard_conn.cache_len(), 1)
+                assert_equal(connector.cache_len(), 0)
+
+                # Connection 2 via shard_conn resumes from shard-local cache & checks split halves
+                var c2 = shard_conn.connect_addr(io, addr, "localhost")
+                var rh, wh = c2^.into_split(io)
+                with rh^.closing(io) as r:
+                    with wh^.closing(io) as w:
+                        assert_true(r.is_resumed())
+                        assert_true(Bool(r.cipher_name()))
+                        assert_true(Bool(w.cipher_name()))
+                        assert_true(r.peer_verified())
+                        assert_true(w.peer_verified())
+                        if case .some(vn) = r.protocol_version_name():
+                            assert_equal(vn, "TLSv1.3")
+                        w.write_all(io, Bytes.from_static("ping2").as_span())
+                        var rx = Array[UInt8, 8](fill=UInt8(0))
+                        read_exact(r[], io, Span(rx)[0:5])
+                        assert_equal(
+                            String(unsafe_from_utf8=Span(rx)[0:5]), "ping2"
+                        )
+
+        var srv_st = acceptor.stats()
+        var cli_st = shard_conn.stats()
+        assert_equal(srv_st.handshakes_completed, UInt64(2))
+        assert_equal(srv_st.active_sessions, UInt64(0))
+        assert_equal(srv_st.bytes_encrypted, UInt64(10))
+        assert_equal(srv_st.bytes_decrypted, UInt64(10))
+        assert_equal(cli_st.handshakes_completed, UInt64(2))
+        assert_equal(cli_st.handshakes_resumed, UInt64(1))
+        assert_equal(cli_st.active_sessions, UInt64(0))
+        assert_equal(cli_st.bytes_encrypted, UInt64(10))
+        assert_equal(cli_st.bytes_decrypted, UInt64(10))
+
+        # Verify handshake failure counter increments on bad hostname
+        var bad_conn_failed = False
+        try:
+            var l2 = TlsListener.bind(io, SockAddr.loopback(0), acceptor.copy())
+            var a2 = l2.local_addr()
+            with l2^.closing(io) as lg2:
+                var lp2 = lg2._ptr.unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+                with io.scope() as grp2:
+
+                    def _srv_fail(
+                        mut io2: FiberIo[SimProactor],
+                        var lp: MutPointer[
+                            TlsListener, MutUnsafeUntrackedOrigin
+                        ],
+                    ):
+                        try:
+                            var s = lp[].accept(io2)
+                            s^.abort(io2)
+                        except:
+                            pass
+
+                    grp2[].spawn(io, lp2, _srv_fail, usable_stack_bytes=262144)
+                    var bad = shard_conn.connect_addr(
+                        io, a2, "wrong-host.example.com"
+                    )
+                    bad^.abort(io)
+        except:
+            bad_conn_failed = True
+        assert_true(bad_conn_failed)
+        assert_true(shard_conn.stats().handshakes_failed >= UInt64(1))
+        assert_equal(shard_conn.stats().active_sessions, UInt64(0))
+
+        # Disabled stats stay zero
+        var quiet_conn = TlsConnector(
+            TlsClientConfig(
+                verify_mode=TlsVerifyMode.FULL,
+                root_store=Optional(roots^),
+                tls_config=TlsConfig(enable_stats=False),
+            ),
+            backend=Optional(be.copy()),
+        )
+        assert_equal(quiet_conn.stats().handshakes_completed, UInt64(0))
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
+
+
+def test_p2_ssl_write_poison_after_want_write_and_probe_idle_fragmented() raises:
+    """P2-10 regressions:
+    1. `SSL_write` error after a `WANT_WRITE` partial flush poisons `TlsStream`.
+    2. `probe_idle_healthy` survives >16 post-handshake TLS 1.3 control records and stays healthy.
+    """
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_proactor_wall_secs(io, VALID_NOT_BEFORE_SECS + 20_000)
+        var be = OpenSsl3Backend()
+        var pair = CertKeyPair.from_pem_bytes(
+            server_chain_pem().as_bytes(),
+            SERVER_KEY_PEM.as_bytes(),
+            Optional(be.copy()),
+        )
+        var roots = RootCertStore.empty(Optional(be.copy()))
+        _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+
+        var acceptor = TlsAcceptor(
+            TlsServerConfig(
+                pair^,
+                tls_config=TlsConfig(
+                    preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                    bio_buf_size=TlsConfig.MIN_BIO_BUF_SIZE,
+                ),
+            ),
+            backend=Optional(be.copy()),
+        )
+        var connector = TlsConnector(
+            TlsClientConfig(
+                verify_mode=TlsVerifyMode.FULL,
+                root_store=Optional(roots^),
+                tls_config=TlsConfig(
+                    preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                    bio_buf_size=TlsConfig.MIN_BIO_BUF_SIZE,
+                ),
+            ),
+            backend=Optional(be.copy()),
+        )
+
+        # 1) SSL_write error after WANT_WRITE partial flush must poison TlsStream
+        var l1 = TlsListener.bind(io, SockAddr.loopback(0), acceptor.copy())
+        var a1 = l1.local_addr()
+        with l1^.closing(io) as lg1:
+            var lp1 = lg1._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv_sink(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUnsafeUntrackedOrigin],
+                ):
+                    try:
+                        var s = lp[].accept(io2)
+                        with s^.closing(io2) as g:
+                            var buf = Array[UInt8, 4096](fill=UInt8(0))
+                            while True:
+                                var n = g.read(io2, Span(buf))
+                                if n == 0:
+                                    break
+                    except:
+                        pass
+
+                grp[].spawn(io, lp1, _srv_sink, usable_stack_bytes=262144)
+
+                var raw_tcp = TcpStream.connect(io, a1)
+                var wrapped = _ShutdownAfterFirstFlushTransport(raw_tcp^)
+                var c = connector.connect(io, wrapped^, "localhost", a1.port())
+                # Pre-fill wbio to ~18428 / 18432 B (leaving < 23 B, smaller than even
+                # a 1-byte TLS 1.3 record) so `net_pending() < bio_buf_size` yet the
+                # next `write_plaintext` is guaranteed to return `WANT_WRITE`, flush
+                # wbio (tripping `armed_session[].write_shutdown = True` after flush > 0),
+                # and then error on the retry `SSL_write`.
+                var seed1 = List[UInt8](length=16_384, fill=UInt8(0x41))
+                var s1 = c.session.write_plaintext(Span(seed1))
+                var seed2 = List[UInt8](length=2_000, fill=UInt8(0x42))
+                var s2 = c.session.write_plaintext(Span(seed2))
+                var pending_before = c.session.net_pending()
+                c.stream.arm(be, c.session.ssl)
+
+                var big = List[UInt8](length=1_024, fill=UInt8(0x5A))
+                var got_err = False
+                try:
+                    _ = c.write(io, Span(big))
+                except:
+                    got_err = True
+                var writes_seen = c.stream.writes_seen
+                var is_poisoned = c.is_poisoned()
+                c.stream.close_inner(io)
+                c^.abort(io)
+
+                assert_true(s1.is_bytes())
+                assert_true(s2.is_bytes())
+                assert_true(
+                    pending_before > 0
+                    and pending_before < TlsConfig.MIN_BIO_BUF_SIZE
+                )
+                assert_true(got_err)
+                assert_true(writes_seen >= 1)
+                assert_true(
+                    is_poisoned,
+                    "TlsStream must be poisoned after WANT_WRITE flush + error",
+                )
+
+        # 2) probe_idle_healthy across >16 TLS 1.3 post-handshake KeyUpdate records
+        var l2 = TlsListener.bind(io, SockAddr.loopback(0), acceptor.copy())
+        var a2 = l2.local_addr()
+        with l2^.closing(io) as lg2:
+            var lp2 = lg2._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+            with io.scope() as grp:
+
+                def _srv_ku(
+                    mut io2: FiberIo[SimProactor],
+                    var lp: MutPointer[TlsListener, MutUnsafeUntrackedOrigin],
+                ) raises:
+                    var s = lp[].accept(io2)
+                    with s^.closing(io2) as g:
+                        # Queue 20 distinct TLS 1.3 KeyUpdate control records (> old 16 cap)
+                        for _ in range(20):
+                            g.key_update(io2, request_peer_update=False)
+                        var buf = Array[UInt8, 8](fill=UInt8(0))
+                        read_exact(g[], io2, Span(buf)[0:4])
+                        g.write_all(io2, Span(buf)[0:4])
+
+                grp[].spawn(io, lp2, _srv_ku, usable_stack_bytes=262144)
+
+                var c = connector.connect_addr(io, a2, "localhost")
+                with c^.closing(io) as g:
+                    # Yield briefly so SimProactor delivers all 20 KeyUpdate records
+                    for _ in range(10):
+                        io.io_sleep_ns(UInt64(1_000_000))
+                    assert_true(
+                        g.probe_idle_healthy(io),
+                        (
+                            "probe_idle_healthy must absorb >16 TLS 1.3 control"
+                            " records"
+                        ),
+                    )
+                    g.write_all(io, Bytes.from_static("ok64").as_span())
+                    var rx = Array[UInt8, 8](fill=UInt8(0))
+                    read_exact(g[], io, Span(rx)[0:4])
+                    assert_equal(String(unsafe_from_utf8=Span(rx)[0:4]), "ok64")
+
+        return True
+
+    assert_true(sim_run(_entry, strict_fds=True).into_value())
 
 
 def main() raises:

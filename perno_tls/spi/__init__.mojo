@@ -1,5 +1,6 @@
 """Tier 2 SPI (`perno_tls.spi`) — Sans-I/O `TlsSession`, `TlsBackend`, `BioPair`, and internals."""
 
+from perno_tls.acceptor import TlsReloadHandle
 from perno_tls.backend.`trait` import (
     BioHandle,
     EvpPkeyHandle,
@@ -44,6 +45,7 @@ from perno_tls.session_cache import (
     format_alpn_csv,
     make_session_cache_key,
 )
+from perno_tls.stats import TlsStatsCollector
 from perno_tls.stream import (
     AsyncReadWith,
     AsyncWriteWith,

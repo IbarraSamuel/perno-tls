@@ -32,13 +32,15 @@ comptime _SHARED_ZERO_U64: UInt64 = 0
 
 @inline(.never)
 def _shared_backend_lock_slot() -> (
-    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+    MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
 ):
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_shared_backend_lock"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_SHARED_ZERO_U64,
         ]()
@@ -48,13 +50,15 @@ def _shared_backend_lock_slot() -> (
 
 @inline(.never)
 def _shared_backend_ptr_slot() -> (
-    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+    MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
 ):
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_tls_shared_backend_ptr"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_SHARED_ZERO_U64,
         ]()
@@ -90,9 +94,9 @@ struct OpenSsl3Backend(TlsBackend):
         var ptr_slot = _shared_backend_ptr_slot()
         var raw = ptr_slot[].load[ordering=.acquire]()
         if raw != UInt64(0):
-            var p = MutPointer[ArcPointer[OpenSslLib], MutUntrackedOrigin](
-                unsafe_from_address=Int(raw)
-            ).as_imm()
+            var p = MutPointer[
+                ArcPointer[OpenSslLib], MutUnsafeUntrackedOrigin
+            ](unsafe_from_address=Int(raw)).as_imm()
             return Self(p[].copy())
 
         var lock = _shared_backend_lock_slot()
@@ -107,9 +111,9 @@ struct OpenSsl3Backend(TlsBackend):
 
         raw = ptr_slot[].load[ordering=.relaxed]()
         if raw != UInt64(0):
-            var p = MutPointer[ArcPointer[OpenSslLib], MutUntrackedOrigin](
-                unsafe_from_address=Int(raw)
-            ).as_imm()
+            var p = MutPointer[
+                ArcPointer[OpenSslLib], MutUnsafeUntrackedOrigin
+            ](unsafe_from_address=Int(raw)).as_imm()
             var cloned = p[].copy()
             lock[].store[ordering=.release](UInt64(0))
             return Self(cloned^)
@@ -156,8 +160,8 @@ struct OpenSsl3Backend(TlsBackend):
             raise TlsError.INVALID_CONFIG
         var bio1: OpaqueOpt = None
         var bio2: OpaqueOpt = None
-        var p1 = Pointer(to=bio1).unsafe_origin_cast[MutUntrackedOrigin]()
-        var p2 = Pointer(to=bio2).unsafe_origin_cast[MutUntrackedOrigin]()
+        var p1 = Pointer(to=bio1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        var p2 = Pointer(to=bio2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var rc = self._lib[].bio_new_bio_pair(
             p1, c_size_t(buf_size), p2, c_size_t(buf_size)
         )

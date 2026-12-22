@@ -1,7 +1,7 @@
 """In-memory and file certificate/key loaders, trust store, OCSP staple bytes, and SNI resolver."""
 
 from std.ffi import c_int, c_long, c_size_t
-from std.memory import MutPointer, Pointer
+from std.memory import MutPointer, Pointer, unsafe_memcpy
 
 from perno.spi import Send, Sync
 from perno_tls.backend.`trait` import EvpPkeyHandle, X509Handle
@@ -33,7 +33,7 @@ def _cleanse_byte_list(ref lib: OpenSslLib, mut buf: List[UInt8]):
         var ptr = (
             buf.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         lib.openssl_cleanse(ptr, c_size_t(n))
 
@@ -47,7 +47,7 @@ def _parse_pem_x509_chain(
         pem.unsafe_ptr()
         .as_imm()
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     guard case .some(bio) = lib.bio_new_mem_buf(raw_ptr, c_int(len(pem))) else:
         _ = lib.drain_errors()
@@ -81,28 +81,12 @@ def _free_x509_list(ref lib: OpenSslLib, mut certs: List[X509Handle]):
 def _validate_cert_key_match(
     ref lib: OpenSslLib, leaf: X509Handle, pkey: EvpPkeyHandle
 ) raises TlsError:
-    guard case .some(meth) = lib.tls_server_method() else:
-        _ = lib.drain_errors()
-        raise TlsError.BACKEND_UNAVAILABLE
-    guard case .some(ctx) = lib.ssl_ctx_new_ex(lib.libctx(), None, meth) else:
-        _ = lib.drain_errors()
-        raise TlsError.OPENSSL_ERROR
-
-    if lib.ssl_ctx_use_certificate(ctx, leaf) != 1:
-        _ = lib.drain_errors()
-        lib.ssl_ctx_free(ctx)
-        raise TlsError.INVALID_PEM
-    if lib.ssl_ctx_use_private_key(ctx, pkey) != 1:
-        _ = lib.drain_errors()
-        lib.ssl_ctx_free(ctx)
-        raise TlsError.KEY_MISMATCH
-    if lib.ssl_ctx_check_private_key(ctx) != 1:
-        _ = lib.drain_errors()
-        lib.ssl_ctx_free(ctx)
-        raise TlsError.KEY_MISMATCH
-
+    """Validates that `pkey` matches `leaf`'s public key via `X509_check_private_key` (no throwaway `SSL_CTX`).
+    """
+    var rc = lib.x509_check_private_key(leaf, pkey)
     _ = lib.drain_errors()
-    lib.ssl_ctx_free(ctx)
+    if rc != 1:
+        raise TlsError.KEY_MISMATCH
 
 
 def _resolve_backend(
@@ -175,7 +159,7 @@ struct CertKeyPair(Copyable, Deinitable, Movable, Send, Sync):
             private_key_pem.unsafe_ptr()
             .as_imm()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var key_bio_opt = lib.bio_new_mem_buf(
             key_raw, c_int(len(private_key_pem))
@@ -251,9 +235,11 @@ struct CertKeyPair(Copyable, Deinitable, Movable, Send, Sync):
                 cert_der_chain[i]
                 .unsafe_ptr()
                 .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
-            var pp = Pointer(to=p).unsafe_origin_cast[MutUntrackedOrigin]()
+            var pp = Pointer(to=p).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var cert_opt = lib.d2i_x509(None, pp, c_long(der_len))
             _ = p
             _ = lib.drain_errors()
@@ -266,9 +252,9 @@ struct CertKeyPair(Copyable, Deinitable, Movable, Send, Sync):
         var kp: ImmBytePtr = (
             private_key_der.unsafe_ptr()
             .as_imm()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
-        var kpp = Pointer(to=kp).unsafe_origin_cast[MutUntrackedOrigin]()
+        var kpp = Pointer(to=kp).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var pkey_opt = lib.d2i_auto_private_key_ex(
             None, kpp, c_long(len(private_key_der)), lctx, None
         )
@@ -356,9 +342,11 @@ struct RootCertStore(Copyable, Deinitable, Movable, Send, Sync):
             raise TlsError.INVALID_PEM
         ref lib = self._backend.lib()
         var p: ImmBytePtr = (
-            der.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+            der.unsafe_ptr()
+            .as_imm()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
-        var pp = Pointer(to=p).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=p).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var cert_opt = lib.d2i_x509(None, pp, c_long(len(der)))
         _ = p
         _ = lib.drain_errors()
@@ -389,7 +377,7 @@ struct RootCertStore(Copyable, Deinitable, Movable, Send, Sync):
 
 
 struct OcspResponse(Copyable, Defaultable, Deinitable, Movable, Send, Sync):
-    """Caller-supplied immutable DER-encoded OCSP staple response bytes (server-only).
+    """Immutable DER-encoded OCSP staple response bytes (server attachment or client peer staple).
     """
 
     var _der: List[UInt8]
@@ -402,11 +390,15 @@ struct OcspResponse(Copyable, Defaultable, Deinitable, Movable, Send, Sync):
 
     @staticmethod
     def from_der_bytes(der: Span[UInt8, _]) raises TlsError -> Self:
-        if len(der) == 0:
+        var n = len(der)
+        if n == 0:
             raise TlsError.INVALID_PEM
-        var out = List[UInt8](capacity=len(der))
-        for i in range(len(der)):
-            out.append(der[i])
+        var out = List[UInt8](length=n, fill=UInt8(0))
+        unsafe_memcpy(
+            dest=out.unsafe_ptr(),
+            src=der.unsafe_ptr().as_imm(),
+            count=n,
+        )
         return Self(out^)
 
     @inline(.always)
