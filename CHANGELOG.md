@@ -6,6 +6,17 @@ Perno-TLS follows semantic versioning across lockstep `0.x` ecosystem releases
 
 ## [Unreleased]
 
+## [v1.3.2] - 2026-12-22
+
+Patch release for Mojo `1.3.0` (`package.version = "0.2.0"`).
+
+### Changed
+
+- **Upstream Pin (`perno v1.3.2`)**:
+  - Updated pinned upstream `perno` dependency (and CI packaging checkout) from
+    `v1.3.1` to `v1.3.2` (`be7a4b2`, picking up the ASAP thread-join fix in
+    `GpuPipelineExecutor` and `HeartbeatMonitor`) and refreshed `pixi.lock`.
+
 ## [v1.3.1] - 2026-12-22
 
 Patch release for Mojo `1.3.0` (`package.version = "0.2.0"`).
