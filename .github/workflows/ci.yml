@@ -3,21 +3,32 @@ name: CI
 on:
   push:
     branches: [main, "feat/**", "fix/**", "ci/**"]
+    tags:
+      - "v*"
   pull_request:
   schedule:
     # Weekly Mojo 1.3.0 ABI/stdlib drift check (Monday 06:00 UTC)
     - cron: "0 6 * * 1"
   workflow_dispatch:
+    inputs:
+      publish_only:
+        description: "Skip test/sanitizer/consumer jobs and only build, test packages, and publish to prefix.dev/mojo-forge"
+        type: boolean
+        default: false
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'default' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
 
 jobs:
   test:
     name: Test (${{ matrix.label }})
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -188,6 +199,7 @@ jobs:
 
   linux-ld3-seccomp:
     name: Linux LD-3 Seccomp Fallback (epoll)
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
@@ -307,6 +319,7 @@ jobs:
 
   sanitizers:
     name: Sanitizers (${{ matrix.label }})
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -401,6 +414,7 @@ jobs:
   package:
     name: Package (${{ matrix.label }})
     needs: [test]
+    if: ${{ always() && !cancelled() && (needs.test.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_only && needs.test.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -501,31 +515,20 @@ jobs:
           run-install: false
           cache: false
 
-      - name: Step 1 — Build pinned perno conda package into ./dist-conda
+      - name: Build & test perno-tls conda package against mojo-forge
         run: |
-          rm -rf "$RUNNER_TEMP/_perno" dist-conda
-          git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
-          git -C "$RUNNER_TEMP/_perno" checkout v1.3.2
-          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
-            pixi exec rattler-build build \
-              --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
-              -c https://conda.modular.com/max \
-              -c conda-forge \
-              --output-dir dist-conda
-
-      - name: Step 2 — Build & test perno-tls conda package against ./dist-conda
-        run: |
+          rm -rf "$RUNNER_TEMP/dist-conda"
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-tls" \
             pixi exec rattler-build build \
               --recipe conda.recipe/recipe.yaml \
-              -c ./dist-conda \
+              -c https://prefix.dev/mojo-forge \
               -c https://conda.modular.com/max \
               -c conda-forge \
-              --output-dir dist-conda
+              --output-dir "$RUNNER_TEMP/dist-conda"
 
-      - name: Verify runtime dependencies (openssl >=3.0,<4 & ca-certificates) in .conda
+      - name: Verify runtime dependencies (openssl >=3.0,<4, ca-certificates & perno >=1.3.0,<1.4) in .conda
         run: |
-          conda_pkg="$(find dist-conda -name 'perno-tls-*.conda' | head -n 1)"
+          conda_pkg="$(find "$RUNNER_TEMP/dist-conda" -name 'perno-tls-*.conda' | head -n 1)"
           test -n "$conda_pkg"
           echo "Inspecting package: $conda_pkg"
           tmpdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/inspect-conda.XXXXXX")"
@@ -548,7 +551,7 @@ jobs:
           deps = data.get("depends", [])
           assert any(d.startswith("openssl >=3.0,<4") for d in deps), f"missing openssl >=3.0,<4 in {deps}"
           assert any(d == "ca-certificates" or d.startswith("ca-certificates ") for d in deps), f"missing ca-certificates in {deps}"
-          assert any(d.startswith("perno >=0.2.0,<0.3") for d in deps), f"missing perno >=0.2.0,<0.3 in {deps}"
+          assert any(d.startswith("perno >=1.3.0,<1.4") for d in deps), f"missing perno >=1.3.0,<1.4 in {deps}"
           for forbidden in ("zstd", "libbrotli", "perno-compress", "perno-ws", "mojn"):
               assert not any(d == forbidden or d.startswith(forbidden + " ") or d.startswith(forbidden + "-") for d in deps), f"unexpected dependency {forbidden} in {deps}"
           print("Verified runtime dependencies:", deps)
@@ -558,13 +561,14 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: perno-tls-conda-${{ matrix.os }}
-          path: dist-conda/**/perno-tls-*.conda
+          path: ${{ runner.temp }}/dist-conda/**/perno-tls-*.conda
           if-no-files-found: error
           retention-days: 7
 
   pixi-build-github-consumer:
     name: Pixi-Build GitHub Consumer (${{ matrix.label }})
     needs: [test]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -637,7 +641,7 @@ jobs:
 
   tested-mojo-version:
     name: Weekly Tested Mojo Version
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.publish_only)
     needs: [test]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -663,3 +667,57 @@ jobs:
           path: tested-mojo-version.txt
           if-no-files-found: error
           retention-days: 90
+
+  publish:
+    name: Publish to prefix.dev (mojo-forge)
+    needs: [package]
+    if: ${{ always() && !cancelled() && needs.package.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify tag matches recipe version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag.removeprefix("v")
+          text = Path("conda.recipe/recipe.yaml").read_text(encoding="utf-8")
+          m = re.search(r'^\s*version:\s*"([^"]+)"', text, re.MULTILINE)
+          assert m and m.group(1) == expected, f"Tag {tag!r} != recipe version {m.group(1) if m else None!r}"
+          print(f"Verified tag {tag} matches conda.recipe/recipe.yaml ({expected})")
+          PY
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          run-install: false
+          cache: false
+
+      - name: Download conda artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: perno-tls-conda-*
+          path: dist-conda
+
+      - name: Upload packages to prefix.dev/mojo-forge
+        run: |
+          set -euo pipefail
+          mapfile -t packages < <(find dist-conda -type f -name '*.conda' | sort)
+          printf 'Found %d package(s):\n' "${#packages[@]}"
+          printf '  %s\n' "${packages[@]}"
+          if [ "${#packages[@]}" -ne 3 ]; then
+            echo "Expected 3 .conda packages, found ${#packages[@]}" >&2
+            exit 1
+          fi
+          pixi exec rattler-build upload prefix \
+            --channel mojo-forge \
+            --skip-existing \
+            --generate-attestation \
+            "${packages[@]}"

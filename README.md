@@ -1,6 +1,6 @@
 # Perno-TLS
 
-[![CI](https://github.com/IbarraSamuel/perno-tls/actions/workflows/ci.yml/badge.svg)](https://github.com/IbarraSamuel/perno-tls/actions/workflows/ci.yml) [![Mojo 1.3.0](https://img.shields.io/badge/Mojo-1.3.0-orange)](https://www.modular.com/mojo) [![OpenSSL 3.x](https://img.shields.io/badge/OpenSSL-3.x-721412)](docs/compatibility.md) [![Version](https://img.shields.io/badge/Version-0.2.0-informational)](CHANGELOG.md) [![Platforms](https://img.shields.io/badge/Platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Linux%20arm64-lightgrey)](docs/compatibility.md) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/IbarraSamuel/perno-tls/actions/workflows/ci.yml/badge.svg)](https://github.com/IbarraSamuel/perno-tls/actions/workflows/ci.yml) [![Mojo 1.3.0](https://img.shields.io/badge/Mojo-1.3.0-orange)](https://www.modular.com/mojo) [![OpenSSL 3.x](https://img.shields.io/badge/OpenSSL-3.x-721412)](docs/compatibility.md) [![Version](https://img.shields.io/badge/Version-1.3.3-informational)](CHANGELOG.md) [![Platforms](https://img.shields.io/badge/Platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Linux%20arm64-lightgrey)](docs/compatibility.md) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 **Zero-allocation, OpenSSL 3.x-backed TLS 1.2 & 1.3 for Mojo.**
 

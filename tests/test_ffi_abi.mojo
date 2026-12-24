@@ -39,7 +39,7 @@ from perno_tls.ffi import (
 
 
 def test_abi_and_version() raises:
-    assert_equal(PERNO_TLS_VERSION, "0.2.0")
+    assert_equal(PERNO_TLS_VERSION, "1.3.3")
     verify_openssl_abi()
     comptime assert conforms_to(OpenSsl3Backend, TlsBackend)
     comptime assert conforms_to(OpenSsl3Backend, Send)
