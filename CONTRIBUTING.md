@@ -8,7 +8,7 @@ Thank you for contributing to **Perno-TLS** (`perno_tls`). This guide covers loc
 
 ## Prerequisites
 
-`perno-tls` requires **Mojo `==1.3.0`** managed via [`pixi`](https://pixi.sh) (automatically pulling `openssl >=3.0,<4`, `ca-certificates`, and pinned `perno` from `https://conda.modular.com/max/` and `conda-forge`):
+`perno-tls` requires **Mojo `==1.3.0`** managed via [`pixi`](https://pixi.sh) (automatically pulling `openssl >=3.0,<4`, `ca-certificates`, and pinned `perno` from `https://prefix.dev/max` and `https://prefix.dev/conda-forge`):
 
 ```bash
 pixi install

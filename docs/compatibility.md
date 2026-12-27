@@ -10,7 +10,7 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 
 ## 1. Supported Platforms, Mojo Toolchain & OpenSSL 3.x Matrix
 
-`perno-tls` targets **Unix platforms natively** across macOS Apple Silicon and Linux (`x86_64` and `aarch64`), verified across push/PR GitHub CI jobs covering native `kqueue` / `io_uring`, Docker seccomp `LD-3` `epoll` fallback, macOS & Linux ASan/UBSan/LSan & TSan, two-step `rattler-build` `.conda` packaging, and `pixi-build-mojo` local + GitHub consumer builds:
+`perno-tls` targets **Unix platforms natively** across macOS Apple Silicon and Linux (`x86_64` and `aarch64`), verified across push/PR GitHub CI jobs covering native `kqueue` / `io_uring`, Docker seccomp `LD-3` `epoll` fallback, macOS & Linux ASan/UBSan/LSan & TSan, `rattler-build` `.conda` packaging published to [Mojo Forge](https://prefix.dev/mojo-forge), and `pixi-build-mojo` local consumer builds:
 
 | Platform | Architecture | Default Perno Proactor | Runtime TLS Library | Status |
 | :--- | :--- | :--- | :--- | :---: |
@@ -23,7 +23,7 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 - **Pinned Mojo version**: `mojo ==1.3.0` (`421b1046`, exact pin; tracked centrally via `TESTED_MOJO_MIN_VERSION` and `TESTED_MOJO_SNAPSHOT` in [`perno_tls/_compat/__init__.mojo`](../perno_tls/_compat/__init__.mojo)).
 - **Pinned `perno` runtime**: `https://github.com/IbarraSamuel/perno` (`0.2.0`) at `tag = "v1.3.0"` (`14a2689`).
 - **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive preserves non-elaborated IR and **requires an exact `mojo-compiler` version match** between build and consumption.
-  - Downstream Pixi projects consuming `perno-tls` via `pixi-build-mojo` automatically build `perno_tls.mojoc` and `perno.mojoc` against the exact `mojo-compiler` resolved in their environment.
+  - Prebuilt `.conda` packages published on `https://prefix.dev/mojo-forge` enforce exact `mojo-compiler` version pins; contributors building against a local checkout via `pixi-build-mojo` build `perno_tls.mojoc` against the exact `mojo-compiler` resolved in their environment.
   - [`conda.recipe/recipe.yaml`](../conda.recipe/recipe.yaml) pins `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
 - **Compiler/stdlib compatibility isolation (`perno_tls._compat`)**: Compiler-version-sensitive Mojo stdlib bindings and toolchain metadata (`downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`) live exclusively in `perno_tls._compat`.
 
@@ -99,26 +99,23 @@ This document specifies `perno-tls`'s platform and OpenSSL 3.x compatibility mat
 
 ## 5. Downstream Consumption Workflows
 
-### A. Pixi GitHub Repository Dependency via `pixi-build-mojo` *(Recommended)*
+### A. Pixi via Mojo Forge (`prefix.dev/mojo-forge`) *(Recommended)*
 
-[`pixi.toml`](../pixi.toml) configures `[workspace] preview = ["pixi-build"]` and `pixi-build-mojo >=0.2.10,<1` with `openssl >=3.0,<4`, `ca-certificates`, and pinned `perno` in `[package.run-dependencies]`:
+Prebuilt `.conda` packages for `perno-tls` (and transitive `perno`) are published on [Mojo Forge](https://prefix.dev/mojo-forge) for `osx-arm64`, `linux-64`, and `linux-aarch64`:
 
 ```toml
 [workspace]
 name = "my-tls-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
-# Or for a local checkout:
-# perno-tls = { path = "/path/to/perno-tls" }
+perno-tls = ">=1.3.3,<1.4"
 ```
 
-Install, run, and build with **zero `-I` flags**:
+Install, run, and build with **zero `-I` flags** (`openssl >=3.0,<4`, `ca-certificates`, and `perno` resolve automatically):
 
 ```bash
 pixi install
@@ -126,7 +123,7 @@ pixi run mojo run --Werror main.mojo
 pixi run mojo build --Werror -O3 main.mojo -o my-tls-app
 ```
 
-Verify both local and GitHub consumer flows via `pixi run test-pixi-build`.
+Contributors developing against a local checkout can enable `preview = ["pixi-build"]` and use `perno-tls = { path = "/path/to/perno-tls" }`, verified via `pixi run test-pixi-build`.
 
 ### B. Manual Precompiled `.mojoc` or `uv` PyPI Wheel Workflow
 
@@ -138,21 +135,13 @@ pixi run test-mojoc           # isolated /tmp consumer + alloc_spy == 0
 
 When using `uv` with the standard PyPI `mojo==1.3.0` wheel (`uv pip install "mojo==1.3.0"`), ensure OpenSSL 3.x shared libraries and a CA bundle are installed on the host (`CONDA_PREFIX`, `SSL_CERT_FILE`, or OS paths) and precompile both `perno` and `perno_tls` with the exact same `mojo-compiler`.
 
-### C. Two-Step Local Conda Package Build (`rattler-build`)
+### C. Local Conda Package Build (`rattler-build`)
 
-Because `perno` is pinned directly from GitHub (`tag = "v1.3.0"` / `14a2689`), build `perno` into `./dist-conda` first, then build `perno-tls` against `./dist-conda`:
+Build `perno-tls` against prebuilt `perno` from `https://prefix.dev/mojo-forge`:
 
 ```bash
-git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout v1.3.0
-
-pixi exec rattler-build build \
-  --recipe /tmp/_perno/conda.recipe/recipe.yaml \
-  -c https://conda.modular.com/max -c conda-forge \
-  --output-dir dist-conda
-
 pixi exec rattler-build build \
   --recipe conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge \
+  -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge \
   --output-dir dist-conda
 ```

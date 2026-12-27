@@ -19,13 +19,12 @@ Guide for AI coding agents **consuming** `perno-tls` in Mojo applications and **
 [workspace]
 name = "my-tls-service"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.3" }
+perno-tls = ">=1.3.3,<1.4"
 ```
 
 - **Exact compiler pin:** `.mojoc` archives require `mojo ==1.3.0`. OpenSSL (`>=3.0,<4`), `ca-certificates`, and `perno` resolve automatically via Pixi.
