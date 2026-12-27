@@ -2,24 +2,21 @@
 
 [![CI](https://github.com/IbarraSamuel/perno-tls/actions/workflows/ci.yml/badge.svg)](https://github.com/IbarraSamuel/perno-tls/actions/workflows/ci.yml) [![Mojo 1.3.0](https://img.shields.io/badge/Mojo-1.3.0-orange)](https://www.modular.com/mojo) [![OpenSSL 3.x](https://img.shields.io/badge/OpenSSL-3.x-721412)](docs/compatibility.md) [![Version](https://img.shields.io/badge/Version-1.3.3-informational)](CHANGELOG.md) [![Platforms](https://img.shields.io/badge/Platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Linux%20arm64-lightgrey)](docs/compatibility.md) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**Zero-allocation, OpenSSL 3.x-backed TLS 1.2 & 1.3 for Mojo.**
+**Fast, OpenSSL 3.x-backed TLS 1.2 & 1.3 for Mojo.**
 
-**Perno-TLS** (`perno_tls`) adds hardened, high-throughput async TLS to [**Perno**](https://github.com/IbarraSamuel/perno) with zero steady-state heap allocations, compile-time linear connection safety, wait-free certificate hot reload, and deterministic simulation testing. Built on pure-memory OpenSSL 3.x BIO rings, it works standalone for any Mojo TCP client or server and powers TLS in [**`perno-http`**](https://github.com/IbarraSamuel/perno-http) and [**`perno-web`**](https://github.com/IbarraSamuel/perno-web).
+Perno-TLS adds secure async TLS connections to [Perno](https://github.com/IbarraSamuel/perno) with safe defaults, zero steady-state heap allocations, and live certificate reloading. Use it directly for any custom TCP client or server — or start higher up with [Perno-HTTP](https://github.com/IbarraSamuel/perno-http) or [Perno-Web](https://github.com/IbarraSamuel/perno-web) if you are building an HTTP service or web API.
 
-> Building an HTTP service or REST API? Start with [**`perno-web`**](https://github.com/IbarraSamuel/perno-web) (web framework) or [**`perno-http`**](https://github.com/IbarraSamuel/perno-http) (HTTP/1.1 & HTTP/2 engine).
+## Why Perno-TLS
 
-## Features
-
-- **Hardened defaults:** TLS 1.2 & 1.3 (1.3 preferred, opt-in `TLS_1_3_ONLY`), ECDHE + AEAD-only ciphers, full CA + hostname/IP SAN checks, and strict truncation defense.
-- **Zero-allocation steady-state I/O:** Pure-memory OpenSSL 3.x BIO rings with zero-copy ring slices, vectored write coalescing, and deterministic teardown.
-- **Production server features:** ALPN (`h2` / `http/1.1`), exact & wildcard SNI, wait-free atomic certificate reload across shards, mTLS, OCSP stapling, and rotatable session tickets.
-- **Fast client resumption:** Thread-safe bounded LRU + TTL session cache with opt-in lock-free shard-local mode (`with_shard_local_cache()`).
-- **Unified plain/TLS & full-duplex split:** Zero-vtable `MaybeTlsStream` (`Plain | Tls`), concurrent `into_split(io)`, and linear `Closing*` guards.
-- **Hermetic simulation testing:** Runs deterministically under `perno.sim_run` with virtual wall-clock certificate validation and zero host trust-store probes.
+- **Secure by default:** Supports TLS 1.2 and 1.3 (preferring 1.3, with an optional TLS 1.3-only mode), strong modern ciphers, full certificate and hostname verification, and system trust roots out of the box.
+- **Built for production servers:** Includes ALPN (`h2` / `http/1.1`), exact and wildcard SNI, zero-downtime certificate reloading across worker cores, mutual TLS (mTLS), OCSP stapling, and rotatable session tickets.
+- **Fast and steady:** Runs OpenSSL 3.x through pure-memory rings with no extra heap allocations during reads and writes, plus bounded session resumption caching for clients.
+- **Clean ergonomics & safety:** One unified stream type works for both plain TCP and TLS, full-duplex splitting supports concurrent reads and writes, and scoped guards prevent leaked connections at compile time.
+- **Deterministic testing:** Test TLS handshakes, expirations, and errors under Perno's virtual-clock simulator without touching the network or system trust store.
 
 ## Installation
 
-Add `perno-tls` to your `pixi.toml`. `pixi-build-mojo` compiles `perno_tls.mojoc` and `perno.mojoc` against your exact Mojo toolchain and installs `openssl >=3.0,<4` and `ca-certificates` automatically:
+Add `perno-tls` to your `pixi.toml`. Pixi installs OpenSSL 3.x, CA certificates, and `perno` automatically:
 
 ```toml
 [workspace]
@@ -31,18 +28,20 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.3" }
 ```
 
 ```bash
 pixi install && pixi run mojo run --Werror main.mojo
 ```
 
-> `.mojoc` archives require an exact `mojo ==1.3.0` match on macOS Apple Silicon or Linux (`x86_64` / `aarch64`). See [Compatibility & Packaging](docs/compatibility.md) for local path deps, manual `.mojoc`, `uv`, and `rattler-build`.
+Supports macOS Apple Silicon and Linux (`x86_64` and `arm64`). Because precompiled Mojo archives require an exact compiler match, keep `mojo = "==1.3.0"` — see [Compatibility & Packaging](docs/compatibility.md) for local paths and alternative workflows.
 
 ## Quickstart
 
-**TLS Client** (hardened defaults + system CA roots):
+### TLS Client
+
+Connect to a server with hardened defaults and system CA verification:
 
 ```mojo
 from std.collections import Array
@@ -64,7 +63,9 @@ def main() raises:
     _ = run(_client)
 ```
 
-**TLS Server** (PEM files + ALPN + off-loop `accept_incoming` + linear closing guard):
+### TLS Server
+
+Load a certificate and key, negotiate ALPN, accept connections off the accept loop, and close every stream cleanly:
 
 ```mojo
 from std.collections import Array
@@ -93,20 +94,23 @@ def main() raises:
     _ = run(_server)
 ```
 
-Run the self-contained loopback echo demo from a repo checkout: `pixi run mojo run --Werror -I . examples/tls_echo.mojo`.
+To try a self-contained loopback demo from a repo checkout, run:
 
-## Performance Highlights
+```bash
+pixi run mojo run --Werror -I . examples/tls_echo.mojo
+```
 
-| Workload (TLS 1.3 `TLS_AES_256_GCM_SHA384`) | `perno-tls` (`-O3`, *1-core*) | Plain `TcpStream` *(1-core)* | OpenSSL C (`-O3`, *2-thread*) |
-| :--- | :---: | :---: | :---: |
-| **Bulk 64 KiB streaming (16 MiB)** | **`1652.21 MiB/s`** | `7835.46 MiB/s` | `2663.56 MiB/s` |
-| **`BufChain` 4 × 16 KiB coalesced** | **`1689.55 MiB/s`** | — | — |
-| **64 B ping-pong latency** (`p50` / `p99`) | **`24.0 µs` / `47.0 µs`** | `19.0 µs` / `35.0 µs` | `24.0 µs` / `39.0 µs` |
-| **Handshake latency** (full / resumed `p50`) | **`606.0 µs` / `398.0 µs`** | — | `607.0 µs` / `376.0 µs` |
+## Performance at a Glance
 
-Measured on macOS `osx-arm64` (Apple M1), Mojo `1.3.0`, OpenSSL `3.6.5` (1-core cooperative client + server fibers vs. 2-thread OpenSSL C; zero steady-state allocations). See [Benchmarks](docs/benchmarks.md) for full tables and repro commands.
+Measured on Apple Silicon M1 (TLS 1.3 `TLS_AES_256_GCM_SHA384`, `-O3`, OpenSSL `3.6.5`, single-core cooperative fibers vs. 2-thread OpenSSL C):
 
-## Perno Ecosystem
+- **Bulk 64 KiB streaming:** `1652.21 MiB/s` (`1689.55 MiB/s` coalesced), vs. `2663.56 MiB/s` for 2-thread OpenSSL C.
+- **64 B ping-pong latency:** `24.0 µs` p50 / `47.0 µs` p99 (matching OpenSSL C's `24.0 µs` p50).
+- **Handshake latency (p50):** `606.0 µs` full / `398.0 µs` resumed (matching OpenSSL C's `607.0 µs` / `376.0 µs`).
+
+See [Benchmarks](docs/benchmarks.md) for full comparison tables and reproduction commands.
+
+## The Perno Ecosystem
 
 ```mermaid
 flowchart BT
@@ -126,43 +130,31 @@ flowchart BT
     mojn["perno-web-mojn (opt-in)"] -.-> web
 ```
 
-| Package | Layer | Use When You Need | Optional Siblings |
-| :--- | :--- | :--- | :--- |
-| [**`perno`**](https://github.com/IbarraSamuel/perno) | Async Runtime | Thread-per-core `io_uring`/`kqueue`/`epoll`, stackful fibers, DST (`SimProactor`), sync primitives | [`perno-compute`](https://github.com/IbarraSamuel/perno/tree/main/perno_compute), [`perno-gpu`](https://github.com/IbarraSamuel/perno/tree/main/perno_gpu) |
-| **[`perno-tls`](https://github.com/IbarraSamuel/perno-tls)** *(this repo)* | Transport Security | Zero-alloc OpenSSL 3.x TLS 1.2/1.3, mTLS, ALPN, SNI hot reload, `MaybeTlsStream` | — |
-| [**`perno-http`**](https://github.com/IbarraSamuel/perno-http) | Protocol Engine | Raw HTTP/1.1 & HTTP/2 multi-shard server, pooled client, Sans-I/O SIMD codecs | [`perno-compress`](https://github.com/IbarraSamuel/perno-http/tree/main/perno_compress), [`perno-ws`](https://github.com/IbarraSamuel/perno-http/tree/main/perno_ws) |
-| [**`perno-web`**](https://github.com/IbarraSamuel/perno-web) | Web Framework | Radix routing, typed extractors, middleware, JSON, WS/SSE, OpenAPI 3.1, auth, metrics | [`perno-web-mojn`](https://github.com/IbarraSamuel/perno-web/tree/main/perno_web_mojn) |
+| Package | Role | Best For |
+| :--- | :--- | :--- |
+| [**`perno`**](https://github.com/IbarraSamuel/perno) | Async runtime | Custom network servers, RPC engines, deterministic testing, and parallel compute |
+| [**`perno-tls`**](https://github.com/IbarraSamuel/perno-tls) *(this repo)* | Transport security | Adding TLS 1.2/1.3, mTLS, ALPN, and hot certificate reloads to TCP streams |
+| [**`perno-http`**](https://github.com/IbarraSamuel/perno-http) | Protocol engine | High-speed HTTP/1.1 and HTTP/2 servers, pooled clients, and raw protocol codecs |
+| [**`perno-web`**](https://github.com/IbarraSamuel/perno-web) | Web framework | REST APIs, routing, typed extractors, middleware, WebSockets, SSE, and auth |
 
-## API Stability
+## Documentation & Resources
 
-- **Tier 1 (`perno_tls`)** — Curated application prelude (`TlsAcceptor`, `TlsConnector`, `TlsListener`, `TlsStream`, `MaybeTlsStream`, configs, certs, errors).
-- **Tier 2 (`perno_tls.spi`)** — Sans-I/O `TlsSession`, `BioPair`, and OpenSSL 3.x backend/lifecycle primitives.
-- **Tier 3 (`perno_tls.experimental`)** — Evolving runtime diagnostics and opt-in stats.
+Perno-TLS keeps its application API in `perno_tls`, low-level OpenSSL and ring primitives in `perno_tls.spi`, and evolving diagnostics in `perno_tls.experimental`. See [Compatibility & Packaging](docs/compatibility.md) for the full stability contract.
 
-Full symbol contract and versioning policy: [Compatibility & Packaging](docs/compatibility.md).
-
-## Documentation & Examples
-
-| Guide | Summary |
-| :--- | :--- |
-| [Getting Started](docs/getting-started.md) | Installation, OpenSSL probe, server/client walkthrough, and TLS fiber stack sizing. |
-| [Security & Trust Store](docs/security-and-trust.md) | Protocol/cipher policy, verification modes, IP-literal SNI, and system vs. hermetic roots. |
-| [Architecture & I/O](docs/architecture-and-io.md) | Sans-I/O `BioPair`, `TlsStream`, `MaybeTlsStream`, full-duplex `into_split`, and error model. |
-| [Server Features & Reload](docs/server-features-and-reload.md) | ALPN, multi-domain SNI, wait-free `.reload()`, tickets, mTLS, OCSP stapling, and `SessionCache`. |
-| [Testing, DST & Sanitizers](docs/testing-dst-and-sanitizers.md) | `SimProactor` DST, zero-allocation checks, ASan/LSan/TSan, and seccomp `epoll`. |
-| [Benchmarks](docs/benchmarks.md) · [Troubleshooting](docs/troubleshooting.md) | Full M1 comparative tables + repros; compile-time linear/tier error & runtime cookbook. |
-| [Compatibility](docs/compatibility.md) · [Design](DESIGN.md) · [Changelog](CHANGELOG.md) | Platform matrix, `.mojoc` pin policy, living ABI specification, and release history. |
-
-Run any example with `pixi run mojo run --Werror -I . examples/<file>.mojo`:
-
-| Example | Demonstrates |
-| :--- | :--- |
-| [`examples/tls_echo.mojo`](examples/tls_echo.mojo) | Async TLS 1.3 echo server & client (`TlsListener`, `TlsIncoming`, `ClosingTlsStream`) |
-| [`examples/tls_client_https.mojo`](examples/tls_client_https.mojo) | `MaybeTlsStream` HTTPS client, `write_chain_with`, `probe_idle_healthy`, and resumption |
-| [`examples/tls_sni_hot_reload.mojo`](examples/tls_sni_hot_reload.mojo) | Exact + wildcard SNI, wait-free shared `TlsAcceptor.reload()`, and ticket rotation |
-| [`examples/tls_mtls_and_ocsp.mojo`](examples/tls_mtls_and_ocsp.mojo) | Mutual TLS (`ClientAuthMode.REQUIRED`), peer cert inspection, and OCSP stapling |
-| [`examples/tls_split_duplex.mojo`](examples/tls_split_duplex.mojo) | Concurrent full-duplex `into_split(io)`, TLS 1.3 `KeyUpdate`, and `reunite()` |
-| [`examples/tls_dst_sim.mojo`](examples/tls_dst_sim.mojo) | Hermetic `SimProactor` DST with virtual clock and zero-FD-leak checks |
+- **Guides**
+  - [Getting Started](docs/getting-started.md) — OpenSSL checks, client/server setup, and worker fiber stack sizing.
+  - [Troubleshooting](docs/troubleshooting.md) — Solutions for common compile-time safety errors and TLS runtime issues.
+  - [Examples](examples/README.md) — 6 runnable demos covering echo, HTTPS, SNI hot reload, mTLS/OCSP, full-duplex split, and simulation.
+- **Deep Dives**
+  - [Security & Trust Store](docs/security-and-trust.md) — Cipher policy, certificate verification, IP-literal SNI, and custom trust roots.
+  - [Architecture & I/O](docs/architecture-and-io.md) — Memory rings, plain-or-TLS streams, full-duplex splitting, and error handling.
+  - [Server Features & Reload](docs/server-features-and-reload.md) — ALPN, SNI, hot certificate reload, session tickets, mTLS, OCSP, and client caching.
+  - [Testing, DST & Sanitizers](docs/testing-dst-and-sanitizers.md) — Deterministic simulation, allocation checks, sanitizers, and OpenSSL interop.
+  - [Benchmarks](docs/benchmarks.md) — Full benchmark tables and reproduction commands.
+  - [Compatibility & Packaging](docs/compatibility.md) — Supported platforms, version pinning, and packaging recipes.
+- **For AI Coding Agents & Contributors**
+  - [`AGENTS.md`](AGENTS.md) — Concise guide for AI coding agents consuming or contributing to `perno-tls` (also referenced by [`CLAUDE.md`](CLAUDE.md)).
+  - [Architecture (`DESIGN.md`)](DESIGN.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md)
 
 ## Development
 
@@ -170,8 +162,8 @@ Run any example with `pixi run mojo run --Werror -I . examples/<file>.mojo`:
 pixi run test-all
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full test, sanitizer, packaging, and formatting matrix.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full test, sanitizer, packaging, and formatting workflow.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+Licensed under the [Apache License, Version 2.0](LICENSE). To report a security issue, see [SECURITY.md](SECURITY.md).
