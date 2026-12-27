@@ -107,7 +107,7 @@ Prebuilt `.conda` packages for `perno-tls` (and transitive `perno`) are publishe
 [workspace]
 name = "my-tls-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
@@ -142,6 +142,6 @@ Build `perno-tls` against prebuilt `perno` from `https://prefix.dev/mojo-forge`:
 ```bash
 pixi exec rattler-build build \
   --recipe conda.recipe/recipe.yaml \
-  -c https://prefix.dev/mojo-forge -c https://conda.modular.com/max -c conda-forge \
+  -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge \
   --output-dir dist-conda
 ```

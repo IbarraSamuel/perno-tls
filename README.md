@@ -22,7 +22,7 @@ Add `perno-tls` to your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-fo
 [workspace]
 name = "my-tls-service"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
