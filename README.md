@@ -16,19 +16,18 @@ Perno-TLS adds secure async TLS connections to [Perno](https://github.com/Ibarra
 
 ## Installation
 
-Add `perno-tls` to your `pixi.toml`. Pixi installs OpenSSL 3.x, CA certificates, and `perno` automatically:
+Add `perno-tls` to your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-forge). Pixi installs OpenSSL 3.x, CA certificates, and `perno` automatically:
 
 ```toml
 [workspace]
 name = "my-tls-service"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.3" }
+perno-tls = ">=1.3.3,<1.4"
 ```
 
 ```bash

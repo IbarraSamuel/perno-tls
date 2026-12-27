@@ -8,22 +8,21 @@
 
 ## 1. Installation & Three-Tier API
 
-Add `perno-tls` to your `pixi.toml` using `pixi-build-mojo`:
+Add `perno-tls` to your `pixi.toml` using [Mojo Forge](https://prefix.dev/mojo-forge):
 
 ```toml
 [workspace]
 name = "my-tls-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
+perno-tls = ">=1.3.3,<1.4"
 ```
 
-`pixi install` automatically compiles `perno_tls.mojoc` and `perno.mojoc`, links `openssl >=3.0,<4` and `ca-certificates`, and lets you run `pixi run mojo run --Werror main.mojo` with zero `-I` flags.
+`pixi install` downloads prebuilt `perno_tls.mojoc` and `perno.mojoc` from Mojo Forge, links `openssl >=3.0,<4` and `ca-certificates`, and lets you run `pixi run mojo run --Werror main.mojo` with zero `-I` flags.
 
 `perno-tls` exports three stability tiers (see [`docs/compatibility.md`](compatibility.md)):
 
