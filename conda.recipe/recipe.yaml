@@ -1,5 +1,5 @@
 context:
-  version: "1.3.3"
+  version: "1.3.4"
 
 package:
   name: perno-tls
@@ -53,6 +53,17 @@ about:
   license: Apache-2.0
   license_file: LICENSE
   summary: Zero-allocation OpenSSL 3.x TLS 1.2 & 1.3 transport for Mojo — mTLS, ALPN, SNI hot reload & deterministic simulation.
+  description: |
+    **Perno-TLS** brings fast, production-hardened TLS 1.2 and 1.3 encryption to Mojo applications built on Perno. Backed by OpenSSL 3.x and designed with safe defaults out of the box, it secures clients and high-traffic servers with zero steady-state heap allocations and zero-downtime certificate reloads.
+
+    ### Key Strengths
+    - **Secure by default:** Prefers TLS 1.3 (with optional TLS 1.3-only mode), enforces modern ciphers and full certificate/hostname verification, and loads system trust roots automatically.
+    - **Production server features:** Supports ALPN (`h2` / `http/1.1`), exact and wildcard SNI, live certificate hot-reloading across worker cores, mutual TLS (mTLS), OCSP stapling, and rotatable session tickets.
+    - **Predictable low latency:** Drives OpenSSL 3.x through in-memory BIO rings with no per-read/write heap allocations and bounded client session resumption caching.
+    - **Clean, leak-safe API:** One unified stream interface handles both plain TCP and TLS, full-duplex splitting allows concurrent reads and writes, and compile-time guards prevent leaked connections.
+    - **Deterministic TLS testing:** Verify handshakes, certificate expirations, and error paths under Perno's virtual-clock simulator without touching the network.
+
+    Installs OpenSSL 3.x, CA certificates, and `perno` automatically via Pixi.
 
 extra:
   maintainers:
